@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">Agent Deck</string>
+    <string name="back_to_deck">‹ Agent Deck’e Dön</string>
+    <string name="widget_description">Antigravity, Claude Code, Codex, Grok, OpenCode ve Hermes için yerel ajan telemetrisi.</string>
+    <string name="widget_refresh">Yenile</string>
+</resources>

@@ -1,0 +1,225 @@
+#!/data/data/app.agdeck/files/usr/bin/bash
+# agdeck-robust: deck-heal v4
+# deck-heal – hält die Robustheits-Bausteine von Agent Deck installiert und repariert sie,
+# z. B. nachdem ein App-Update Dateien überschrieben hat.
+#
+#   deck-heal           prüfen + reparieren + ausführlicher Bericht mit Funktionstests
+#   deck-heal --quiet   nur prüfen + reparieren; meldet sich nur, wenn es etwas repariert hat
+#
+# Läuft automatisch: in jedem neuen Terminal (~/.bashrc) und bei jedem Claude-Start (SessionStart-Hook).
+# Die Originale liegen in ~/.local/share/agent-deck-robust/files (App-Updates fassen $HOME nicht an).
+# Jede Datei trägt eine Kennung "agdeck-robust: <name> v<N>". Ersetzt wird eine installierte Datei
+# nur, wenn ihr die Kennung fehlt oder ihre Nummer kleiner ist – eine neuere Fassung bleibt.
+set -u
+P=/data/data/app.agdeck/files/usr
+H=${HOME:-/data/data/app.agdeck/files/home}
+BASE=$H/.local/share/agent-deck-robust
+FILES=$BASE/files
+QUIET=0; [[ ${1:-} == --quiet ]] && QUIET=1
+STAMP=$(printf '%(%Y%m%d-%H%M%S)T' -1)
+REPAIRED=()
+
+note() { REPAIRED+=("$1"); }
+say()  { (( QUIET )) || printf '%s\n' "$*"; }
+
+mkdir -p "$BASE" 2>/dev/null
+exec 9>"$BASE/.lock"
+if (( QUIET )); then flock -n 9 || exit 0; else flock 9; fi
+
+marker_version() {   # Nummer N aus "# agdeck-robust: <name> vN" in den ersten Zeilen
+	local f=$1 line i=0
+	[[ -f $f ]] || return 0
+	while (( i++ < 3 )) && IFS= read -r line; do
+		if [[ $line =~ ^#\ agdeck-robust:\ [A-Za-z0-9._-]+\ v([0-9]+) ]]; then
+			printf '%s' "${BASH_REMATCH[1]}"
+			return 0
+		fi
+	done < "$f" 2>/dev/null
+}
+
+install_component() {   # quelle ziel modus
+	local src=$FILES/$1 dst=$2 mode=$3 want have tmp
+	want=$(marker_version "$src")
+	have=$(marker_version "$dst")
+	[[ -n $want ]] || return 0
+	[[ -n $have ]] && (( have >= want )) && return 0
+	if [[ -e $dst ]]; then
+		mkdir -p "$BASE/replaced/$STAMP"
+		cp -p "$dst" "$BASE/replaced/$STAMP/${dst//\//_}" 2>/dev/null
+	fi
+	mkdir -p "${dst%/*}"
+	tmp=$dst.agdeck-tmp.$$
+	if cp "$src" "$tmp" && chmod "$mode" "$tmp" && mv -f "$tmp" "$dst"; then
+		note "$1 → $dst (${have:+v$have→}v$want)"
+	else
+		rm -f "$tmp"
+		note "FEHLER: $1 konnte nicht nach $dst geschrieben werden"
+	fi
+}
+
+is_elf() { local m; IFS= read -r -n 4 m < "$1" 2>/dev/null; [[ $m == $'\x7fELF' ]]; }
+
+# --- 1. Antigravity in eigenen Ordner (sein Selbst-Update installiert neben sich selbst) --------
+if [[ -f $P/bin/agy ]] && is_elf "$P/bin/agy"; then
+	mkdir -p "$P/libexec/agdeck/agy"
+	mv -f "$P/bin/agy" "$P/libexec/agdeck/agy/agy"
+	[[ -f $P/bin/agy.va39 ]] && mv -f "$P/bin/agy.va39" "$P/libexec/agdeck/agy/agy.va39"
+	note "Antigravity nach libexec/agdeck/agy verschoben"
+fi
+
+# --- 2. Bausteine ----------------------------------------------------------------------------
+install_component preload.sh      "$P/libexec/agdeck/preload.sh"       644
+install_component glibc-direct.py "$P/libexec/agdeck/glibc-direct.py"  644
+install_component agdeck-guard.py "$P/libexec/agdeck/agdeck-guard.py"  644
+install_component agdeck-env.sh   "$P/etc/profile.d/agdeck-env.sh"     644
+install_component deck-agents     "$P/bin/deck-agents"                 755
+[[ -d $H/.local/share/claude/versions || -e $P/bin/claude ]] && install_component claude "$P/bin/claude" 755
+[[ -d $P/libexec/agdeck/agy ]]                                && install_component agy      "$P/bin/agy"      755
+[[ -x $P/libexec/agdeck/opencode/opencode ]]                  && install_component opencode "$P/bin/opencode" 755
+[[ -e $H/.grok/bin/grok || -e $P/bin/grok ]]                  && install_component grok     "$P/bin/grok"     755
+[[ -e $P/opt/agent-deck/server/grok-wrapper.sh ]] &&
+	install_component grok-wrapper.sh "$P/opt/agent-deck/server/grok-wrapper.sh" 755
+[[ $(readlink "$P/bin/deck-heal" 2>/dev/null) == "$BASE/deck-heal" ]] || {
+	ln -sfn "$BASE/deck-heal" "$P/bin/deck-heal" && note "Befehl deck-heal angelegt"; }
+
+# --- 3. Verweise -----------------------------------------------------------------------------
+if [[ -x $P/glibc/lib/ld-linux-aarch64.so.1 ]] &&
+	[[ $(readlink /data/data/app.agdeck/ld 2>/dev/null) != "$P/glibc/lib/ld-linux-aarch64.so.1" ]]; then
+	python3 -I "$P/libexec/agdeck/glibc-direct.py" link && note "Lader-Verweis /data/data/app.agdeck/ld repariert"
+fi
+if [[ -e $H/.local/bin/claude || -L $H/.local/bin/claude ]] &&
+	[[ $(readlink "$H/.local/bin/claude") != "$P/bin/claude" ]]; then
+	ln -sfn "$P/bin/claude" "$H/.local/bin/claude" && note "~/.local/bin/claude zeigt wieder auf den Starter"
+fi
+SAFE=$(. "$P/libexec/agdeck/preload.sh" 2>/dev/null && agdeck_safe_preload)
+PLAIN=$(. "$P/libexec/agdeck/preload.sh" 2>/dev/null && agdeck_plain_preload)
+WANT_PRELOAD=${SAFE:-$PLAIN}
+
+# Gemeinsame Anweisungen für alle Agenten
+if [[ -f $H/.config/agent-deck/AGENTS.md ]]; then
+	for t in "$H/.claude/CLAUDE.md" "$H/.codex/AGENTS.md" "$H/.grok/AGENTS.md" "$H/.gemini/GEMINI.md"; do
+		[[ -d ${t%/*} ]] || continue
+		[[ -e $t || -L $t ]] && continue
+		ln -s "$H/.config/agent-deck/AGENTS.md" "$t" && note "Agenten-Anweisungen verlinkt: $t"
+	done
+fi
+# node-gyp braucht auf Android diese Variable
+if [[ ! -e $H/.gyp/include.gypi ]]; then
+	mkdir -p "$H/.gyp" && printf "{'variables': {'android_ndk_path': ''}}\n" > "$H/.gyp/include.gypi" &&
+		note "~/.gyp/include.gypi angelegt"
+fi
+
+# --- 4. Selbst-Aufruf sicherstellen ------------------------------------------------------------
+# Nur in interaktiven Terminals: Claude Code startet seine Shells mit einem Socket als Eingabe,
+# und bash liest dann ~/.bashrc auch für einzelne Befehle – dort ist es nicht nötig (Claude-Hook).
+# Außerdem: ~/.grok/bin steht im PATH vor $PREFIX/bin – "grok" im Terminal soll trotzdem über den
+# Starter laufen (Update-Schutz, DNS über proot).
+if [[ -f $H/.bashrc ]] && [[ $(<"$H/.bashrc") != *"agent-deck-robust v3"* ]]; then
+	B_TMP=$H/.bashrc.agdeck-tmp.$$
+	awk '/^# >>> agent-deck-robust/{skip=1} !skip{print} /^# <<< agent-deck-robust/{skip=0}' "$H/.bashrc" > "$B_TMP" &&
+	cat >> "$B_TMP" <<'EOF'
+# >>> agent-deck-robust v3 >>>
+case $- in *i*)
+	[ -x "$HOME/.local/share/agent-deck-robust/deck-heal" ] && "$HOME/.local/share/agent-deck-robust/deck-heal" --quiet
+	[ -x /data/data/app.agdeck/files/usr/bin/grok ] && grok() { /data/data/app.agdeck/files/usr/bin/grok "$@"; }
+	;;
+esac
+# <<< agent-deck-robust <<<
+EOF
+	if [[ -s $B_TMP ]]; then mv -f "$B_TMP" "$H/.bashrc" && note "Aufruf in ~/.bashrc eingetragen (nur interaktive Terminals)"; else rm -f "$B_TMP"; fi
+fi
+CS=$H/.claude/settings.json
+if [[ -f $CS ]] && [[ $(<"$CS") != *agent-deck-robust/deck-heal* ]]; then
+	if python3 -I - "$CS" "$BASE/deck-heal --quiet" <<'PY'
+import json, os, sys
+path, cmd = sys.argv[1], sys.argv[2]
+with open(path) as f:
+    data = json.load(f)
+hooks = data.setdefault('hooks', {}).setdefault('SessionStart', [])
+hooks.append({'hooks': [{'type': 'command', 'command': cmd}]})
+tmp = path + '.agdeck-tmp'
+with open(tmp, 'w') as f:
+    json.dump(data, f, indent=2)
+    f.write('\n')
+os.replace(tmp, path)
+PY
+	then note "Claude-SessionStart-Hook eingetragen"; else note "FEHLER: ~/.claude/settings.json nicht lesbar – Hook nicht eingetragen"; fi
+fi
+
+# --- 5. Laufender tmux-Server der App: neue Sitzungen sollen den richtigen Wert bekommen ----------
+if [[ -n $WANT_PRELOAD && -S $P/var/run/tmux-$(id -u)/agentendeck ]]; then
+	cur=$(TMUX_TMPDIR=$P/var/run tmux -L agentendeck show-environment -g LD_PRELOAD 2>/dev/null)
+	if [[ -n $cur && $cur != "LD_PRELOAD=$WANT_PRELOAD" ]]; then
+		TMUX_TMPDIR=$P/var/run tmux -L agentendeck set-environment -g LD_PRELOAD "$WANT_PRELOAD" &&
+			note "LD_PRELOAD im tmux-Server der App aktualisiert"
+	fi
+fi
+
+# --- Ergebnis ----------------------------------------------------------------------------------
+if (( QUIET )); then
+	if (( ${#REPAIRED[@]} )); then
+		printf 'deck-heal: %s\n' "${REPAIRED[@]}" >&2
+		printf '%s  %s\n' "$STAMP" "${REPAIRED[@]}" >> "$BASE/heal.log"
+	fi
+	exit 0
+fi
+(( ${#REPAIRED[@]} )) && { printf '%s  %s\n' "$STAMP" "${REPAIRED[@]}" >> "$BASE/heal.log"; }
+
+ok()   { printf '  \033[32m✓\033[0m %s\n' "$*"; }
+bad()  { printf '  \033[31m✗\033[0m %s\n' "$*"; FAILS=$((FAILS + 1)); }
+info() { printf '  \033[33m!\033[0m %s\n' "$*"; }
+FAILS=0
+echo "deck-heal – Agent-Deck-Umgebung"
+if (( ${#REPAIRED[@]} )); then
+	echo "Repariert:"; for r in "${REPAIRED[@]}"; do info "$r"; done
+else
+	echo "Repariert: nichts nötig"
+fi
+
+echo "termux-exec / LD_PRELOAD:"
+if [[ -n $SAFE ]]; then ok "sicherer Wert geprüft und aktiv (Android- und glibc-Programme)"
+else info "Rückfall aktiv: sicherer Wert funktioniert hier nicht → glibc-Starter ohne termux-exec (wie früher)"; fi
+T=$(mktemp "$P/tmp/deck-heal.XXXXXX"); printf '#!/usr/bin/env sh\necho ok\n' > "$T"; chmod 700 "$T"
+[[ $(LD_PRELOAD=$WANT_PRELOAD "$P/bin/sh" -c "$T" 2>/dev/null) == ok ]] && ok "Skripte mit #!/usr/bin/env laufen" || bad "Skripte mit #!/usr/bin/env laufen nicht"
+rm -f "$T"
+if [[ -x $P/glibc/lib/ld-linux-aarch64.so.1 ]]; then
+	LD_PRELOAD=${SAFE:-} "$P/glibc/lib/ld-linux-aarch64.so.1" --library-path "$P/glibc/lib" "$P/glibc/lib/libc.so.6" >/dev/null 2>&1 &&
+		ok "glibc-Programme starten" || bad "glibc-Programme starten nicht"
+fi
+
+echo "Agenten:"
+check_agent() {   # name befehl...
+	local n=$1 out; shift
+	if ! command -v "$1" >/dev/null 2>&1 && [[ ! -x $1 ]]; then info "$n: nicht installiert"; return; fi
+	if out=$(timeout 90 "$@" </dev/null 2>/dev/null | tail -1) && [[ -n $out ]]; then ok "$n: $out"; else bad "$n: startet nicht"; fi
+}
+check_agent "Claude Code" "$P/bin/claude" --version
+D=$H/.local/share/claude/versions
+B=$(ls -1 "$D" 2>/dev/null | grep -E '^[0-9]+\.[0-9]+\.[0-9]+$' | sort -rV | head -1)
+if [[ -n $B ]]; then
+	[[ $(printf 'x\n' | LD_PRELOAD=${SAFE:-} bash -c "exec -a ugrep '$D/$B' -c x" 2>/dev/null) == 1 ]] &&
+		ok "Claude: eingebautes grep/find funktioniert" || bad "Claude: eingebautes grep/find funktioniert nicht"
+fi
+check_agent "Codex"       codex --version
+check_agent "Grok"        "$P/bin/grok" --version
+[[ -d $P/libexec/agdeck/agy ]] && check_agent "Antigravity" env AGY_UPDATE_DEBUG= "$P/bin/agy" --version
+[[ -x $P/libexec/agdeck/opencode/opencode ]] && check_agent "OpenCode" "$P/bin/opencode" --version
+command -v hermes >/dev/null 2>&1 && check_agent "Hermes" hermes --version
+for n in antigravity grok; do
+	s=$(python3 -I -c "import json,sys; print(json.load(open(sys.argv[1])).get('status',''))" "$P/var/lib/agdeck/guard/$n.json" 2>/dev/null)
+	case $s in
+		ok) ok "Update-Schutz $n: aktiv" ;;
+		restored) info "Update-Schutz $n: hat ein defektes Update zurückgerollt (siehe $P/var/lib/agdeck/guard/$n/rejected)" ;;
+		test-failed) bad "Update-Schutz $n: Funktionstest schlägt fehl" ;;
+	esac
+done
+
+echo "Selbstheilung:"
+[[ $(<"$H/.bashrc") == *"agent-deck-robust v3"* ]] && ok "läuft in jedem neuen Terminal" || bad "Aufruf in ~/.bashrc fehlt"
+[[ -f $CS && $(<"$CS") == *agent-deck-robust/deck-heal* ]] && ok "läuft bei jedem Claude-Start" || bad "Claude-Hook fehlt"
+if [[ -f $P/opt/agent-deck/server/core.mjs ]]; then
+	grep -q agdeck-preload "$P/opt/agent-deck/server/core.mjs" && ok "App-Server gibt den sicheren Wert weiter" ||
+		info "App-Server ohne Fix (z. B. nach App-Update) – Claude, Antigravity, Grok und Terminals gleichen das selbst aus, nur Codex nicht ganz"
+fi
+echo "Bitte selbst am Gerät prüfen: Entwickleroptionen → „Disable child process restrictions“; Akku → Agent Deck → „Uneingeschränkt“."
+(( FAILS == 0 ))

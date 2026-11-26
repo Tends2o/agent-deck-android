@@ -1,0 +1,44 @@
+#!/data/data/app.agdeck/files/usr/bin/sh
+# agdeck-robust: claude v3
+# Claude Code ist ein normales Linux-Programm (glibc). Dieser Starter
+#  - stellt jede Version einmal auf direkten Start um und testet sie (libexec/agdeck/glibc-direct.py),
+#  - nimmt automatisch die nächstältere Version, falls eine nicht läuft,
+#  - gibt termux-exec an Claudes Shells, Hooks und MCP-Server weiter, wenn das auf diesem Gerät
+#    nachweislich funktioniert (libexec/agdeck/preload.sh) – sonst gilt das alte Verhalten,
+#  - ersetzt Claudes eigenen Updater durch "deck-agents update claude" (einmal täglich im
+#    Hintergrund): neue Versionen werden erst nach Prüfsumme, Umstellung und Test sichtbar,
+#  - verhindert, dass ein ~/.local/bin/claude (z. B. von "claude update") ihn verdeckt.
+P=/data/data/app.agdeck/files/usr
+LOADER="$P/glibc/lib/ld-linux-aarch64.so.1"
+export TMPDIR="${TMPDIR:-$P/tmp}"
+export SHELL="${SHELL:-$P/bin/bash}"
+export USE_BUILTIN_RIPGREP="${USE_BUILTIN_RIPGREP:-0}"
+export DISABLE_AUTOUPDATER=1
+
+U=$P/var/lib/agdeck/claude-update
+if [ -z "${AGDECK_NO_UPDATE:-}" ] && [ -z "$(find "$U.stamp" -mmin -1440 2>/dev/null)" ] && [ -x "$P/bin/deck-agents" ]; then
+  mkdir -p "${U%/*}" 2>/dev/null
+  ( setsid nice -n 10 "$P/bin/deck-agents" update claude </dev/null >"$U.log" 2>&1 & ) 2>/dev/null
+fi
+
+SAFE=$(. "$P/libexec/agdeck/preload.sh" 2>/dev/null && agdeck_safe_preload)
+if [ -n "$SAFE" ]; then export LD_PRELOAD="$SAFE"; else unset LD_PRELOAD; fi
+
+L="$HOME/.local/bin/claude"
+if [ -e "$L" ] || [ -L "$L" ]; then
+  [ "$(readlink "$L")" = "$P/bin/claude" ] || ln -sfn "$P/bin/claude" "$L" 2>/dev/null
+fi
+
+D="$HOME/.local/share/claude/versions"
+for B in $(ls -1 "$D" 2>/dev/null | grep -E '^[0-9]+\.[0-9]+\.[0-9]+$' | sort -rV); do
+  [ -x "$D/$B" ] || continue
+  if python3 -I "$P/libexec/agdeck/glibc-direct.py" ensure "$D/$B"; then
+    exec "$D/$B" "$@"
+  fi
+  if "$LOADER" --library-path "$P/glibc/lib" "$D/$B" --version >/dev/null 2>&1; then
+    exec "$LOADER" --library-path "$P/glibc/lib" "$D/$B" "$@"
+  fi
+  echo "Claude Code $B startet auf diesem Gerät nicht – versuche die vorherige Version." >&2
+done
+echo "Claude Code fehlt oder keine Version startet – 'deck-agents install claude' ausführen." >&2
+exit 1

@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">Agent Deck</string>
+    <string name="back_to_deck">‹ 返回 Agent Deck</string>
+    <string name="widget_description">Antigravity、Claude Code、Codex、Grok、OpenCode 和 Hermes 的本地代理状态。</string>
+    <string name="widget_refresh">刷新</string>
+</resources>

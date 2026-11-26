@@ -1,0 +1,49 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Agent Deck – Setup</title>
+<style>
+  :root{color-scheme:dark}
+  body{margin:0;min-height:100vh;display:grid;place-items:center;background:#09090b;color:#f4f3ee;font:15px/1.5 system-ui,sans-serif}
+  .box{width:min(420px,88vw)}
+  h1{font-size:20px;margin:0 0 6px} p{margin:0 0 18px;color:#a1a1aa}
+  .bar{height:10px;border-radius:6px;background:#27272a;overflow:hidden}
+  .fill{height:100%;width:0;background:linear-gradient(90deg,#14b8a6,#a3e635);transition:width .25s}
+  .row{display:flex;justify-content:space-between;margin-top:10px;font:12px ui-monospace,monospace;color:#71717a}
+  #file{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;max-width:75%}
+  .err{color:#f87171;white-space:pre-wrap;margin-top:16px;font:12px ui-monospace,monospace}
+</style></head>
+<body><div class="box">
+  <h1 id="title">Setting up Agent Deck</h1>
+  <p id="desc">Extracting the built-in Linux environment once (bash, node, python, git, tmux …). This takes about a minute.</p>
+  <div class="bar"><div class="fill" id="fill"></div></div>
+  <div class="row"><span id="file">Preparing …</span><span id="pct">0 %</span></div>
+  <div class="err" id="err" hidden></div>
+</div>
+<script>
+  const S = {
+    en: ['Setting up Agent Deck', 'Extracting the built-in Linux environment once (bash, node, python, git, tmux …). This takes about a minute.', 'Preparing …', 'Setup failed:\n', '\n\nPlease restart the app.'],
+    de: ['Agent Deck wird eingerichtet', 'Die Linux-Umgebung wird einmalig entpackt (bash, node, python, git, tmux …). Das dauert etwa eine Minute.', 'Vorbereiten …', 'Einrichtung fehlgeschlagen:\n', '\n\nBitte App neu starten.'],
+    es: ['Configurando Agent Deck', 'Descomprimiendo el entorno Linux integrado una sola vez (bash, node, python, git, tmux …). Tarda aproximadamente un minuto.', 'Preparando …', 'Error en la configuración:\n', '\n\nReinicia la aplicación.'],
+    fr: ['Configuration d’Agent Deck', 'Extraction unique de l’environnement Linux intégré (bash, node, python, git, tmux …). Cela prend environ une minute.', 'Préparation …', 'Échec de la configuration :\n', '\n\nVeuillez redémarrer l’application.'],
+    it: ['Configurazione di Agent Deck', 'Estrazione unica dell’ambiente Linux integrato (bash, node, python, git, tmux …). Richiede circa un minuto.', 'Preparazione …', 'Configurazione non riuscita:\n', '\n\nRiavvia l’app.'],
+    pt: ['Configurando Agent Deck', 'Extraindo o ambiente Linux integrado uma única vez (bash, node, python, git, tmux …). Leva cerca de um minuto.', 'Preparando …', 'Falha na configuração:\n', '\n\nReinicie o aplicativo.'],
+    tr: ['Agent Deck Kuruluyor', 'Yerleşik Linux ortamı bir kez açılıyor (bash, node, python, git, tmux …). Bu yaklaşık bir dakika sürer.', 'Hazırlanıyor …', 'Kurulum başarısız:\n', '\n\nLütfen uygulamayı yeniden başlatın.'],
+    ja: ['Agent Deck をセットアップ中', '内蔵Linux環境を初回展開しています（bash, node, python, git, tmux …）。約1分かかります。', '準備中 …', 'セットアップに失敗しました:\n', '\n\nアプリを再起動してください。'],
+    zh: ['正在初始化 Agent Deck', '正在首次解压内置 Linux 环境（bash、node、python、git、tmux …），大约需要一分钟。', '准备中 …', '初始化失败：\n', '\n\n请重启应用。']
+  };
+  const lang = ((navigator.language || 'en').toLowerCase().split(/[-_]/)[0]);
+  const L = S[lang] || S.en;
+  document.documentElement.lang = S[lang] ? lang : 'en';
+  document.getElementById('title').textContent = L[0];
+  document.getElementById('desc').textContent = L[1];
+  document.getElementById('file').textContent = L[2];
+  window.setupProgress = (pct, name) => {
+    document.getElementById('fill').style.width = pct + '%';
+    document.getElementById('pct').textContent = pct + ' %';
+    if (name) document.getElementById('file').textContent = name;
+  };
+  window.setupError = msg => {
+    const e = document.getElementById('err'); e.hidden = false;
+    e.textContent = L[3] + msg + L[4];
+  };
+</script></body></html>

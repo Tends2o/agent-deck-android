@@ -1,0 +1,13 @@
+#!/data/data/app.agdeck/files/usr/bin/sh
+# agdeck-robust: agy v1
+# Starter für Antigravity. Das eigentliche agy liegt in libexec/agdeck/agy – dorthin installiert es
+# auch seine Selbst-Updates. Vor jedem Start prüft agdeck-guard, ob ein Update kam, passt es an
+# (Pfade, LD_PRELOAD) und holt bei einem kaputten Update die letzte funktionierende Fassung zurück.
+P=/data/data/app.agdeck/files/usr
+D=$P/libexec/agdeck/agy
+[ -x "$D/agy" ] || { echo "Antigravity fehlt – 'deck-agents install antigravity' ausführen." >&2; exit 1; }
+python3 -I "$P/libexec/agdeck/agdeck-guard.py" antigravity || true
+SAFE=$(. "$P/libexec/agdeck/preload.sh" 2>/dev/null && agdeck_safe_preload)
+if [ -n "$SAFE" ]; then export LD_PRELOAD="$SAFE"; else unset LD_PRELOAD; fi
+export PREFIX="${PREFIX:-$P}"
+exec "$D/agy" "$@"

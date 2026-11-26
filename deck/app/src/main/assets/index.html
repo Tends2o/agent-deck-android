@@ -1,0 +1,291 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover,interactive-widget=resizes-content">
+  <meta name="theme-color" content="#08080A">
+  <meta name="color-scheme" content="dark">
+  <title>Agent Deck Local</title>
+  <link rel="stylesheet" href="vendor/xterm.css">
+  <link rel="stylesheet" href="style.css?v=330">
+</head>
+<body>
+<header id="header">
+  <button class="brand" id="home" data-i18n-aria="brand_aria" aria-label="Go to Agent Deck Local home">
+    <span class="logo" aria-hidden="true"><i></i><i></i><i></i><i></i></span>
+    <span class="brand-lockup"><span class="brand-word">Agent Deck</span><span class="brand-tag">local</span></span>
+  </button>
+  <span class="connection" id="connection"><i aria-hidden="true"></i><span data-i18n="connecting">Connecting…</span></span>
+  <button class="icon header-gear" id="settings" data-i18n-aria="settings_aria" data-i18n-title="settings_title" aria-label="Connection and settings" title="Settings">
+    <svg width="15.5" height="15.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+      <circle cx="12" cy="12" r="3"/>
+      <path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/>
+    </svg>
+  </button>
+</header>
+
+<main id="layout">
+  <aside id="sidebar">
+    <div class="side-top">
+      <span class="eyebrow" data-i18n="eyebrow_workspace">00 / WORKSPACE</span>
+      <button class="btn small accent" id="new-side" data-i18n="btn_new">+ New</button>
+    </div>
+    <div class="filters" id="filters"></div>
+    <label class="search">
+      <span aria-hidden="true">⌕</span>
+      <input id="session-search" data-i18n-placeholder="search_sessions_placeholder" data-i18n-aria="search_sessions_aria" placeholder="Filter session or project…" aria-label="Search sessions">
+    </label>
+    <div class="side-tabs">
+      <button class="active" data-list="active" data-i18n="tab_sessions">Sessions</button>
+      <button data-list="archive" data-i18n="tab_archive">Archive</button>
+      <button data-list="history" data-i18n="tab_history">Local History</button>
+    </div>
+    <div id="session-list"></div>
+    <div class="side-foot">
+      <span class="dot-teal">●</span> <span data-i18n="side_foot_1">Keeps running locally in its own Linux environment.</span><br>
+      <span class="dim" data-i18n="side_foot_2">Even when the app is closed.</span>
+    </div>
+  </aside>
+
+  <section id="welcome">
+    <canvas id="welcome-bg" aria-hidden="true"></canvas>
+    <div class="welcome-top">
+      <div class="welcome-controls" role="group" data-i18n-aria="welcome_controls_aria" aria-label="Deck controls">
+        <button type="button" class="usage-refresh" id="refresh-usage" data-i18n-aria="refresh_limits_title" data-i18n-title="refresh_limits_title" aria-label="Refresh usage limits" title="Refresh usage limits">
+          <svg width="13.5" height="13.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M21 12a9 9 0 1 1-2.64-6.36"/>
+            <polyline points="21 3 21 9 15 9"/>
+          </svg>
+        </button>
+        <span class="ctrl-divider" aria-hidden="true"></span>
+        <button type="button" class="active-btn" id="running-count" data-i18n-aria="active_sessions_aria" aria-label="Show running sessions">
+          <i class="active-dot" aria-hidden="true"></i>
+          <span class="active-label">0 active</span>
+          <svg class="active-arrow" width="11.5" height="11.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><line x1="5" y1="12" x2="19" y2="12"/><polyline points="12 5 19 12 12 19"/></svg>
+        </button>
+      </div>
+    </div>
+    <div class="welcome-hero">
+      <h1 class="mosaic-title" aria-label="Agent Deck local">
+        <span id="mosaic-wordmark" class="mosaic-wordmark" aria-hidden="true"></span>
+        <span class="mosaic-sub">local</span>
+      </h1>
+    </div>
+    <div class="resume-strip" id="resume-strip" hidden data-i18n-aria="resume_strip_aria" aria-label="Resume running sessions"></div>
+    <div class="agent-grid" id="agent-grid"></div>
+    <div class="notice" id="offline-notice" hidden>
+      <span data-i18n="offline_notice">The local service is not active yet.</span>
+      <button id="start-local-svc" data-i18n="start_service">Start service</button>
+      <button id="retry" data-i18n="reconnect">Reconnect</button>
+    </div>
+  </section>
+
+  <section id="workspace" hidden>
+    <div class="workspace-head">
+      <button class="icon" id="back-deck" data-i18n-aria="sessions_overview_aria" aria-label="Session overview">☰</button>
+      <div class="session-avatar" id="session-avatar"></div>
+      <div class="grow">
+        <h2 id="session-title"></h2>
+        <button class="folder-link" id="session-folder"></button>
+      </div>
+      <button class="icon" id="session-more" data-i18n-aria="session_actions_aria" aria-label="Session actions">⋯</button>
+    </div>
+    <div id="session-strip"></div>
+    <nav class="view-tabs" id="view-tabs">
+      <button data-view="terminal" class="active"><span data-i18n="tab_terminal">Terminal</span> <i class="live-dot"></i></button>
+      <button data-view="chat" data-i18n="tab_chat">Chat</button>
+      <button data-view="files" data-i18n="tab_files">Files</button>
+      <button data-view="changes" data-i18n="tab_changes">Changes</button>
+      <button data-view="preview" data-i18n="tab_preview">Preview</button>
+    </nav>
+    <div id="view-content">
+      <section id="terminal-view">
+        <div class="terminal-tools">
+          <span class="eyebrow" id="terminal-state">LOCAL PTY · LIVE</span>
+          <button id="term-type" class="icon term-tool-btn" data-i18n-aria="term_type_aria" data-i18n-title="term_type_title" aria-label="Type directly into terminal" title="Open keyboard">
+            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="2" y="4" width="20" height="16" rx="2"/><path d="M6 8h.01M10 8h.01M14 8h.01M18 8h.01M6 12h.01M10 12h.01M14 12h.01M18 12h.01M7 16h10"/></svg>
+          </button>
+          <button id="find-terminal" class="icon term-tool-btn" data-i18n-aria="term_find_aria" data-i18n-title="term_find_title" aria-label="Find in terminal" title="Find">
+            <svg width="14.5" height="14.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="11" cy="11" r="7"/><line x1="21" y1="21" x2="16.65" y2="16.65"/></svg>
+          </button>
+          <button id="term-focus" class="icon term-tool-btn" data-i18n-aria="term_focus_aria" data-i18n-title="term_focus_title" aria-label="Toggle focus mode" title="Focus mode">
+            <svg width="14.5" height="14.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="15 3 21 3 21 9"/><polyline points="9 21 3 21 3 15"/><line x1="21" y1="3" x2="14" y2="10"/><line x1="3" y1="21" x2="10" y2="14"/></svg>
+          </button>
+        </div>
+        <button id="focus-exit" class="focus-exit" type="button" hidden data-i18n-aria="focus_exit_aria" aria-label="Exit focus mode">
+          <i class="focus-dot" aria-hidden="true"></i>
+          <span id="focus-label" data-i18n="focus_label">Focus</span>
+          <span aria-hidden="true">⤡</span>
+        </button>
+        <div id="terminal"></div>
+        <div id="dterm" class="dterm" hidden></div>
+        <button class="jump" id="terminal-bottom" data-i18n="jump_live">↓ Live</button>
+      </section>
+
+      <section id="chat-view" hidden>
+        <div class="chat-toolbar">
+          <div class="chat-search-wrap">
+            <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="11" cy="11" r="7"/><line x1="21" y1="21" x2="16.65" y2="16.65"/></svg>
+            <input type="search" id="chat-search" data-i18n-placeholder="chat_search_placeholder" data-i18n-aria="chat_search_placeholder" placeholder="Search in chat…" aria-label="Search in chat">
+          </div>
+          <button type="button" id="toggle-chat-steps" class="chat-tool-pill" aria-pressed="false" data-i18n="chat_steps_btn" data-i18n-title="chat_steps_title" title="Show or hide tool and reasoning steps">Steps</button>
+          <button type="button" id="export-chat" class="chat-tool-pill" data-i18n="chat_export_btn" data-i18n-title="chat_export_title" title="Export chat">↓ Export</button>
+        </div>
+        <div id="chat-messages"></div>
+        <div id="chat-live-bar" class="chat-live-bar" hidden></div>
+        <div id="chat-note" class="dim"></div>
+      </section>
+
+      <section id="files-view" hidden>
+        <div class="section-toolbar">
+          <button class="btn small" id="upload-files" data-i18n="files_upload">↑ Upload</button>
+          <button class="text-button" id="refresh-files" data-i18n="files_refresh">↻ Refresh</button>
+        </div>
+        <div class="eyebrow section-label" data-i18n="files_artifacts_heading">IMAGES &amp; ARTIFACTS</div>
+        <div id="artifact-list"></div>
+        <div class="eyebrow section-label" data-i18n="files_project_heading">PROJECT FILES</div>
+        <div class="file-path">
+          <button class="icon" id="folder-up" data-i18n-aria="files_parent_aria" aria-label="Parent folder">↑</button>
+          <span id="browse-path"></span>
+        </div>
+        <div id="file-list"></div>
+      </section>
+
+      <section id="changes-view" hidden>
+        <div class="section-toolbar">
+          <button class="btn small" id="review-code" data-i18n="git_review_btn">Review code</button>
+          <button class="text-button" id="refresh-git" data-i18n="git_refresh">↻ Refresh</button>
+        </div>
+        <p class="dim small-text" data-i18n="git_tap_hint">Tap a line to send a review comment directly to the agent.</p>
+        <pre id="git-status"></pre>
+        <div id="diff"></div>
+      </section>
+
+      <section id="preview-view" hidden>
+        <div class="pane-empty">
+          <span class="preview-glyph" aria-hidden="true">◎</span>
+          <h3 data-i18n="preview_title">Local Live Preview</h3>
+          <p data-i18n-html="preview_desc">Open a local dev server on <code>127.0.0.1</code> directly in an isolated preview view including HMR &amp; WebSockets.</p>
+          <form id="preview-form">
+            <label><span data-i18n="preview_port_label">Local port</span>
+              <input id="preview-port" inputmode="numeric" value="3000" type="number" min="1024" max="65535">
+            </label>
+            <button class="btn accent" type="submit" data-i18n="preview_open">Open preview ↗</button>
+          </form>
+          <button id="start-preview" class="text-button" data-i18n="preview_ask_agent">Ask agent to start the dev server</button>
+        </div>
+      </section>
+    </div>
+
+    <div id="artifact-tray" hidden></div>
+    <div id="action-bar" class="action-bar" role="toolbar" data-i18n-aria="dock_aria" aria-label="Command bar">
+      <div id="quick-input-bar" class="quick-input-bar" hidden>
+        <span class="quick-input-tag"><i class="s-dot input" aria-hidden="true"></i><span data-i18n="quick_select">Select</span></span>
+        <div class="quick-input-keys">
+          <button class="qkey" type="button" data-arrow="up" aria-label="Up">↑</button>
+          <button class="qkey" type="button" data-arrow="down" aria-label="Down">↓</button>
+          <button class="qkey qkey-primary" type="button" data-extra-key="enter" data-i18n="quick_ok">↵ OK</button>
+          <button class="qkey" type="button" data-extra-key="escape" aria-label="Esc">Esc</button>
+        </div>
+      </div>
+
+      <div id="key-deck" class="key-deck" hidden>
+        <div class="dpad">
+          <button id="btn-up" class="dpad-btn dpad-up" type="button" data-arrow="up" aria-label="Up">
+            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="18 15 12 9 6 15"/></svg>
+          </button>
+          <button id="btn-left" class="dpad-btn dpad-left" type="button" data-arrow="left" aria-label="Left">
+            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="15 18 9 12 15 6"/></svg>
+          </button>
+          <button class="dpad-btn dpad-center" type="button" data-extra-key="enter" aria-label="Enter">↵</button>
+          <button id="btn-right" class="dpad-btn dpad-right" type="button" data-arrow="right" aria-label="Right">
+            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="9 18 15 12 9 6"/></svg>
+          </button>
+          <button id="btn-down" class="dpad-btn dpad-down" type="button" data-arrow="down" aria-label="Down">
+            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="6 9 12 15 18 9"/></svg>
+          </button>
+        </div>
+        <div class="key-grid">
+          <button class="kchip" type="button" data-extra-key="tab">Tab</button>
+          <button class="kchip" type="button" data-extra-key="shift-tab">⇧Tab</button>
+          <button class="kchip" type="button" data-extra-text="/">/</button>
+          <button class="kchip" type="button" data-extra-key="ctrl-o">^O</button>
+          <button class="kchip" type="button" data-extra-key="ctrl-r">^R</button>
+          <button class="kchip" type="button" data-extra-key="rewind">Rewind</button>
+          <button class="kchip" type="button" data-extra-key="page-up">Pg↑</button>
+          <button class="kchip" type="button" data-extra-key="page-down">Pg↓</button>
+          <button id="btn-deck-kbd" class="kchip kchip-kbd" type="button" data-i18n-aria="term_type_title" data-i18n-title="term_type_title" aria-label="Open keyboard" title="Open keyboard">
+            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="2" y="4" width="20" height="16" rx="2"/><path d="M6 8h.01M10 8h.01M14 8h.01M18 8h.01M6 12h.01M10 12h.01M14 12h.01M18 12h.01M7 16h10"/></svg>
+          </button>
+        </div>
+      </div>
+
+      <div class="dock-main" id="dock-main">
+        <button id="btn-attach" class="dock-icon" type="button" data-i18n-aria="attach_title" data-i18n-title="dock_attach_title" aria-label="Insert & Attach" title="Attach">
+          <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><line x1="12" y1="5" x2="12" y2="19"/><line x1="5" y1="12" x2="19" y2="12"/></svg>
+        </button>
+
+        <div class="dock-seg dock-ctrl" id="dock-ctrl" role="group">
+          <button id="btn-esc" class="dock-seg-btn" type="button" aria-label="Escape">Esc</button>
+          <span class="dock-sep" aria-hidden="true"></span>
+          <button id="btn-ctrl-c" class="dock-seg-btn" type="button" aria-label="Ctrl + C">^C</button>
+        </div>
+
+        <div class="dock-seg dock-voice" id="dock-voice" role="group">
+          <button id="btn-dict" class="dock-seg-btn dock-voice-dict" type="button" data-i18n-aria="dock_dict" aria-label="Dictate">
+            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 2a3 3 0 0 0-3 3v7a3 3 0 0 0 6 0V5a3 3 0 0 0-3-3z"/><path d="M19 10v2a7 7 0 0 1-14 0v-2"/><line x1="12" y1="19" x2="12" y2="22"/></svg>
+            <span data-i18n="dock_dict">Dictate</span>
+          </button>
+          <span class="dock-sep dock-live-sep" id="dock-live-sep" aria-hidden="true"></span>
+          <button id="btn-live" class="dock-seg-btn dock-voice-live" type="button" data-i18n-aria="dock_live" aria-label="Live">
+            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2 10v3"/><path d="M6 6v11"/><path d="M10 3v18"/><path d="M14 8v7"/><path d="M18 5v13"/><path d="M22 10v3"/></svg>
+            <span data-i18n="dock_live">Live</span>
+          </button>
+        </div>
+
+        <button id="btn-more-keys" class="dock-icon dock-nav-btn" type="button" data-i18n-title="dock_more_title" aria-expanded="false" title="Tap: Key Deck · Swipe: Arrows">
+          <svg class="ico-pad" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="9 6 12 3 15 6"/><polyline points="15 18 12 21 9 18"/><polyline points="6 9 3 12 6 15"/><polyline points="18 15 21 12 18 9"/><circle cx="12" cy="12" r="1.4" fill="currentColor" stroke="none"/></svg>
+          <svg class="ico-close" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="6 9 12 15 18 9"/></svg>
+          <span class="swipe-hint" id="nav-swipe-hint" aria-hidden="true"></span>
+        </button>
+      </div>
+
+      <div class="dock-recording" id="dock-recording" hidden>
+        <span class="rec-indicator" aria-hidden="true"></span>
+        <span class="rec-timer" id="rec-timer">00:00</span>
+        <span class="rec-wave" id="rec-wave" aria-hidden="true"><i></i><i></i><i></i><i></i></span>
+        <span class="rec-label" id="rec-label" data-i18n="dock_rec_dict">Dictating…</span>
+        <button id="btn-rec-esc" class="rec-cancel" type="button" data-i18n-aria="dock_cancel_aria" aria-label="Discard">Esc</button>
+        <button id="btn-stop" class="rec-stop" type="button" data-i18n-aria="dock_stop" aria-label="Stop">
+          <svg width="10" height="10" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><rect x="4" y="4" width="16" height="16" rx="3"/></svg>
+          <span data-i18n="dock_stop">Stop</span>
+        </button>
+      </div>
+    </div>
+  </section>
+</main>
+
+<div id="popup-stack" class="popup-stack" aria-live="polite"></div>
+
+<dialog id="modal">
+  <div class="modal-head">
+    <h2 id="modal-title"></h2>
+    <button class="icon" id="modal-close" data-i18n-aria="popup_close" aria-label="Close">×</button>
+  </div>
+  <div id="modal-body"></div>
+</dialog>
+<div id="toast" role="status" aria-live="polite"></div>
+<input id="file-input" type="file" multiple hidden>
+
+<script src="vendor/xterm.js"></script>
+<script src="vendor/fit.js"></script>
+<script src="vendor/search.js"></script>
+<script src="vendor/web-links.js"></script>
+<script src="vendor/marked.js"></script>
+<script src="vendor/purify.js"></script>
+<script src="i18n.js?v=330"></script>
+<script src="deck-term.js?v=330"></script>
+<script src="deck-config.js"></script>
+<script src="app.js?v=330"></script>
+</body>
+</html>

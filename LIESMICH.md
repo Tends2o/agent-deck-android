@@ -1,0 +1,88 @@
+# Agent Deck (Deutsch)
+
+**Deine lokale Linux-Workstation für KI-Coding-Agenten — direkt auf Android.**
+
+Starte **Antigravity**, **Claude Code**, **Codex**, **Grok**, **OpenCode**, **Hermes Agent** und ein vollwertiges **Linux-Terminal (Bash)** parallel in einer eigenen, selbstheilenden ARM64-Linux-/tmux-Umgebung auf deinem Smartphone — ohne SSH-Server, ohne Cloud-Zwang und ohne fest einprogrammierte API-Keys.
+
+> Für die ausführliche englische Startseite mit allen 12 Screenshots siehe [README.md](README.md).
+
+<div align="center">
+<table>
+  <tr>
+    <td align="center" width="33%"><img src="docs/screenshots/01-home-dark.png" alt="Startseite Dark" width="230"><br><sub><b>Startseite</b> · 7 Kacheln &amp; Quotas</sub></td>
+    <td align="center" width="33%"><img src="docs/screenshots/04-terminal-dock.png" alt="Terminal und Key-Deck" width="230"><br><sub><b>Live-Terminal</b> · D-Pad &amp; Key-Deck</sub></td>
+    <td align="center" width="33%"><img src="docs/screenshots/11-settings-i18n-stt.png" alt="Einstellungen Sprache und Diktat" width="230"><br><sub><b>Einstellungen</b> · 9 Sprachen &amp; Diktat</sub></td>
+  </tr>
+</table>
+</div>
+
+---
+
+## Highlights
+
+- **6 KI-Coding-Agenten + Bash lokal auf Android**:
+  - **Antigravity (`ag`)**, **Claude Code (`cc`)**, **Codex (`cx`)**, **Grok (`gk`)**, **OpenCode (`oc`)**, **Hermes Agent (`hm`)** und **Terminal (`sh`)**
+  - Einfache Installation über `deck-agents install <name>` oder `deck-agents install all`
+  - Automatische Selbstheilung (`deck-heal`) für `glibc`, sicheres `LD_PRELOAD` und Update-Schutz
+- **Komplette Arbeitsumgebung für unterwegs**:
+  - **Live-Terminal (`xterm.js` + `tmux`)** mit D-Pad, Key-Deck, Fokusmodus und automatischer Bestätigungsleiste (`SELECT · ↑ ↓ ↵ OK Esc`)
+  - **Strukturierter Chat** mit Markdown, Codeblöcken, einklappbaren Denk-/Tool-Schritten, Suche und Export
+  - **Dateibrowser & Artefakte** mit Editor, Vorschau für Bilder/PDFs und Upload in den Prompt
+  - **Git-Änderungen** mit farbigem Diff — jede Zeile antippbar für direkte Review-Kommentare an den Agenten
+  - **Lokale Live-Vorschau** für Dev-Server auf `127.0.0.1` inkl. HMR & WebSockets
+- **9 Sprachen + Auto**: Englisch, Deutsch, Spanisch, Französisch, Italienisch, Portugiesisch, Türkisch, Japanisch und Chinesisch (Web-UI, Server-Meldungen, Android-Benachrichtigungen & Widget).
+- **Spracheingabe & BYOK-API-Keys**:
+  - Diktieren per **Android Lokal** (kostenlos, ohne Key) oder eigenem Key für **Groq Whisper**, **OpenAI**, **OpenRouter** oder **Custom/Self-Hosted Whisper**
+  - Optionale Agenten-API-Keys werden ausschließlich lokal in `~/.agent-deck/secrets.json` (`0600`) gespeichert und nur an den jeweils passenden Agenten übergeben.
+- **Sperrbildschirm-Status, Pop-ups & Homescreen-Widget**: Behalte laufende Sitzungen und Rückfragen im Blick, auch wenn die App im Hintergrund läuft.
+
+---
+
+## Schnellstart
+
+1. **APK bauen und installieren** (siehe unten).
+2. **App öffnen** — beim ersten Start entpackt Agent Deck automatisch seine eigene Linux-Umgebung und startet den lokalen Hintergrunddienst.
+3. **Agenten installieren** — im integrierten Terminal:
+   ```bash
+   deck-agents install claude opencode hermes
+   # oder alle auf einmal:
+   deck-agents install all
+   ```
+4. **Sprache & Diktat einstellen** — über das Zahnrad (**⚙ Einstellungen**) oben rechts.
+
+### Empfohlene Android-Einstellungen
+
+Damit Android laufende Agenten im Hintergrund nicht beendet:
+- **Akku**: *Einstellungen → Apps → Agent Deck → Akku → **Uneingeschränkt***
+- **Android 12+**: *Entwickleroptionen → **Beschränkungen für untergeordnete Prozesse deaktivieren*** (*Disable child process restrictions*)
+
+---
+
+## Selbst bauen & testen
+
+Voraussetzungen: JDK 17+, Android SDK (`aapt2`, `d8`, `zipalign`, `apksigner`, `android.jar`), Node.js 20+, Python 3 sowie ein ARM64-Bootstrap-Archiv unter `bootstrap/`.
+
+```bash
+# Node.js-Abhängigkeiten installieren
+(cd deck && npm install)
+
+# Eigenen Signier-Schlüssel erzeugen (bleibt lokal, steht in .gitignore)
+bash tools/new-keystore.sh
+
+# APK bauen und signieren
+bash tools/build.sh
+# Ausgabe: out/AgentDeck-3.3.0.apk
+
+# Automatisierte Tests ausführen
+cd deck && npm test
+```
+
+## Sicherheit & Datenschutz
+
+- Server lauscht ausschließlich auf `127.0.0.1` (Loopback) mit zufälligem Token (`~/.agent-deck/local-token`, `0600`).
+- Keine API-Keys, Passwörter oder Keystores im Repository.
+- Alle persönlichen Schlüssel liegen nur lokal auf dem Gerät (`secrets.json`, `0600`) und sind im Dateibrowser blockiert.
+
+## Lizenz
+
+[MIT-Lizenz](LICENSE)

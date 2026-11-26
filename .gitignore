@@ -1,0 +1,31 @@
+# Signing keystore and credentials - NEVER commit
+signing/
+*.jks
+*.keystore
+keystore.pass
+keystore.properties
+
+# Built APKs and release artifacts
+out/
+referenz/
+
+# Large binary Linux bootstrap archive (see README.md for build/packaging)
+bootstrap/*.tar.gz
+bootstrap/*.zip
+
+# Node dependencies (re-installed via `cd deck && npm install`)
+node_modules/
+
+# Runtime state, secrets, logs, caches
+deck/state/
+*.env
+.env.*
+secrets.json
+local-token
+
+# Python / OS / Editor artifacts
+**/__pycache__/
+*.pyc
+.DS_Store
+*.bak
+*.tmp

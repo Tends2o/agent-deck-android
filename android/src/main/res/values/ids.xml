@@ -1,0 +1,21 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <id name="avatar" />
+    <id name="count_idle" />
+    <id name="count_input" />
+    <id name="count_working" />
+    <id name="detail" />
+    <id name="dot" />
+    <id name="empty" />
+    <id name="header" />
+    <id name="item" />
+    <id name="list" />
+    <id name="refresh" />
+    <id name="running" />
+    <id name="running_label" />
+    <id name="stand" />
+    <id name="state" />
+    <id name="time" />
+    <id name="title" />
+    <id name="widget_root" />
+</resources>

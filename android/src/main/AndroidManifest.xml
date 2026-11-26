@@ -1,0 +1,48 @@
+<?xml version="1.0" encoding="utf-8"?>
+<manifest xmlns:android="http://schemas.android.com/apk/res/android" package="app.agdeck">
+    <uses-permission android:name="android.permission.INTERNET"/>
+    <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE"/>
+    <uses-permission android:name="android.permission.RECORD_AUDIO"/>
+    <uses-permission android:name="android.permission.VIBRATE"/>
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE"/>
+    <uses-permission android:name="android.permission.WAKE_LOCK"/>
+    <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED"/>
+    <uses-permission android:name="android.permission.READ_EXTERNAL_STORAGE"/>
+    <uses-permission android:name="android.permission.WRITE_EXTERNAL_STORAGE"/>
+    <uses-permission android:name="android.permission.MANAGE_EXTERNAL_STORAGE"/>
+    <uses-permission android:name="android.permission.POST_NOTIFICATIONS"/>
+    <uses-permission android:name="android.permission.REQUEST_IGNORE_BATTERY_OPTIMIZATIONS"/>
+    <uses-feature android:name="android.hardware.microphone" android:required="false"/>
+    <application android:allowBackup="false" android:icon="@mipmap/ic_launcher" android:label="Agent Deck" android:requestLegacyExternalStorage="true" android:supportsRtl="true" android:theme="@style/DeckTheme" android:usesCleartextTraffic="true">
+        <activity android:configChanges="keyboard|keyboardHidden|navigation|orientation|screenLayout|uiMode|screenSize|smallestScreenSize|density" android:exported="true" android:launchMode="singleTask" android:name="de.privat.agentendeck.local.MainActivity" android:windowSoftInputMode="adjustResize">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN"/>
+                <category android:name="android.intent.category.LAUNCHER"/>
+            </intent-filter>
+        </activity>
+        <activity-alias android:exported="false" android:name="app.agdeck.app.TermuxActivity" android:targetActivity="de.privat.agentendeck.local.MainActivity"/>
+        <activity android:exported="false" android:name="de.privat.agentendeck.local.PreviewActivity" android:windowSoftInputMode="adjustResize"/>
+        <activity android:exported="false" android:name="de.privat.agentendeck.local.StorageActivity" android:theme="@android:style/Theme.Translucent.NoTitleBar"/>
+        <service android:exported="false" android:name="app.agdeck.app.TermuxService"/>
+        <receiver android:exported="false" android:name="app.agdeck.app.TermuxOpenReceiver"/>
+        <receiver android:exported="false" android:name="app.agdeck.app.TermuxAppReceiver">
+            <intent-filter>
+                <action android:name="app.agdeck.app.reload_style"/>
+            </intent-filter>
+        </receiver>
+        <receiver android:exported="true" android:name="de.privat.agentendeck.local.BootReceiver">
+            <intent-filter>
+                <action android:name="android.intent.action.BOOT_COMPLETED"/>
+            </intent-filter>
+        </receiver>
+        <receiver android:exported="false" android:label="Agent Deck" android:name="de.privat.agentendeck.local.DeckWidget">
+            <intent-filter>
+                <action android:name="android.appwidget.action.APPWIDGET_UPDATE"/>
+            </intent-filter>
+            <meta-data android:name="android.appwidget.provider" android:resource="@xml/deck_widget_info"/>
+        </receiver>
+        <service android:exported="false" android:name="de.privat.agentendeck.local.DeckWidgetService" android:permission="android.permission.BIND_REMOTEVIEWS"/>
+        <provider android:authorities="app.agdeck.files" android:exported="false" android:grantUriPermissions="true" android:name="de.privat.agentendeck.local.DeckFiles"/>
+        <provider android:authorities="app.agdeck.open" android:exported="false" android:grantUriPermissions="true" android:name="de.privat.agentendeck.local.OpenFiles"/>
+    </application>
+</manifest>

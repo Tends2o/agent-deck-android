@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">Agent Deck</string>
+    <string name="back_to_deck">‹ Zurück zu Agent Deck</string>
+    <string name="widget_description">Lokale Agenten-Telemetrie für Antigravity, Claude Code, Codex, Grok, OpenCode und Hermes.</string>
+    <string name="widget_refresh">Aktualisieren</string>
+</resources>

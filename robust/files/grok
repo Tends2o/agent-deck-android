@@ -1,0 +1,15 @@
+#!/data/data/app.agdeck/files/usr/bin/sh
+# agdeck-robust: grok v1
+# Starter für Grok (statisches Linux-Programm, aktualisiert sich selbst in ~/.grok/downloads).
+# Vor jedem Start prüft agdeck-guard, ob ein Update kam, und holt bei einem kaputten Update die
+# letzte funktionierende Fassung zurück. Grok sucht /etc/resolv.conf, die es auf Android nicht
+# gibt – proot blendet nur diese eine Datei ein.
+P=/data/data/app.agdeck/files/usr
+G="$HOME/.grok/bin/grok"
+[ -x "$G" ] || { echo "Grok fehlt – 'deck-agents install grok' ausführen." >&2; exit 1; }
+python3 -I "$P/libexec/agdeck/agdeck-guard.py" grok || true
+# Grok selbst ist das egal; seine Shells bekommen so termux-exec, ohne dass glibc-Programme abstürzen.
+SAFE=$(. "$P/libexec/agdeck/preload.sh" 2>/dev/null && agdeck_safe_preload)
+[ -n "$SAFE" ] && export LD_PRELOAD="$SAFE"
+if [ -r /etc/resolv.conf ]; then exec "$G" "$@"; fi
+exec "$P/bin/proot" --kill-on-exit -b "$P/etc/resolv.conf:/etc/resolv.conf" "$G" "$@"
