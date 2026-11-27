@@ -8,18 +8,23 @@ import android.os.Build;
 import android.os.Process;
 import android.system.Os;
 import java.io.BufferedInputStream;
+import java.io.BufferedReader;
 import java.io.File;
 import java.io.FileInputStream;
 import java.io.FileOutputStream;
 import java.io.FilterInputStream;
 import java.io.IOException;
 import java.io.InputStream;
+import java.io.InputStreamReader;
 import java.nio.charset.StandardCharsets;
 import java.security.SecureRandom;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.TreeMap;
+import java.util.concurrent.TimeUnit;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 import java.util.zip.GZIPInputStream;
 
 final class Engine {
@@ -28,6 +33,7 @@ final class Engine {
     static final String MARKER = ".agdeck-bootstrap";
     /** Steht in opt/agent-deck/.version; ändert sich die Version, wird der Deck-Server neu ausgepackt. */
     static final String DECK_VERSION = BuildConfig.VERSION_NAME + "/" + BuildConfig.VERSION_CODE;
+    private static final Pattern ROBUST_MARKER = Pattern.compile("^# agdeck-robust: [A-Za-z0-9._-]+ v([0-9]+)");
 
     interface EntryListener {
         void onEntry(int i, String str);
@@ -202,6 +208,106 @@ final class Engine {
             }
             throw th3;
         }
+    }
+
+    /**
+     * Synchronisiert die mitgelieferten Robustheits-Skripte (deck-heal, deck-agents, Starter)
+     * nach ~/.local/share/agent-deck-robust, ohne neuere lokale Versionen zu überschreiben,
+     * und führt bei Änderungen oder frischer Installation einmalig deck-heal --quiet aus.
+     */
+    static synchronized void deployRobust(Context context) {
+        File srcRoot = new File(deckDir(context), "robust");
+        if (!srcRoot.isDirectory()) {
+            return;
+        }
+        File dstRoot = new File(home(context), ".local/share/agent-deck-robust");
+        File dstFiles = new File(dstRoot, "files");
+        dstFiles.mkdirs();
+
+        boolean changed = false;
+        File srcHeal = new File(srcRoot, "deck-heal");
+        File dstHeal = new File(dstRoot, "deck-heal");
+        try {
+            if (syncRobustFile(srcHeal, dstHeal, 0755)) {
+                changed = true;
+            }
+            File srcFiles = new File(srcRoot, "files");
+            File[] list = srcFiles.isDirectory() ? srcFiles.listFiles() : null;
+            if (list != null) {
+                for (File f : list) {
+                    if (f.isFile() && syncRobustFile(f, new File(dstFiles, f.getName()), 0644)) {
+                        changed = true;
+                    }
+                }
+            }
+        } catch (IOException ignored) {
+        }
+
+        boolean needsHeal = changed
+            || !new File(prefix(context), "bin/deck-heal").exists()
+            || !new File(prefix(context), "libexec/agdeck/preload.sh").exists();
+        if (needsHeal && dstHeal.isFile()) {
+            chmod(dstHeal, 0755);
+            try {
+                File log = logFile(context);
+                if (log.getParentFile() != null) {
+                    log.getParentFile().mkdirs();
+                }
+                ProcessBuilder pb = new ProcessBuilder(prefix(context) + "/bin/bash", dstHeal.getPath(), "--quiet")
+                    .directory(new File(home(context)))
+                    .redirectErrorStream(true)
+                    .redirectOutput(ProcessBuilder.Redirect.appendTo(log));
+                applyEnv(pb, context);
+                java.lang.Process p = pb.start();
+                if (!p.waitFor(20, TimeUnit.SECONDS)) {
+                    p.destroyForcibly();
+                }
+            } catch (Exception ignored) {
+            }
+        }
+    }
+
+    private static boolean syncRobustFile(File src, File dst, int mode) throws IOException {
+        if (!src.isFile()) {
+            return false;
+        }
+        int want = robustVersion(src);
+        int have = robustVersion(dst);
+        if (dst.isFile() && (want <= 0 || have >= want)) {
+            return false;
+        }
+        File parent = dst.getParentFile();
+        if (parent != null) {
+            parent.mkdirs();
+        }
+        File tmp = new File(dst.getPath() + ".agdeck-tmp");
+        copyFile(src, tmp);
+        chmod(tmp, mode);
+        if (!tmp.renameTo(dst)) {
+            tmp.delete();
+            throw new IOException("Kann " + dst + " nicht aktualisieren");
+        }
+        return true;
+    }
+
+    private static int robustVersion(File file) {
+        if (file == null || !file.isFile()) {
+            return 0;
+        }
+        try (BufferedReader br = new BufferedReader(new InputStreamReader(new FileInputStream(file), StandardCharsets.UTF_8))) {
+            for (int i = 0; i < 3; i++) {
+                String line = br.readLine();
+                if (line == null) {
+                    break;
+                }
+                Matcher m = ROBUST_MARKER.matcher(line);
+                if (m.find()) {
+                    return Integer.parseInt(m.group(1));
+                }
+            }
+        } catch (Exception ignored) {
+        }
+        return 0;
     }
 
     static Map<String, String> env(Context context) {

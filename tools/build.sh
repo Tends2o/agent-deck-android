@@ -61,6 +61,9 @@ step "Quellen bereitstellen ($APP_ID)"
 cp -r "$PRJ/android/src/main" "$B/stage/android"
 cp -r "$PRJ/deck" "$B/stage/deck"
 rm -rf "$B/stage/deck/state" "$B/stage/deck/.version"
+if [ -d "$PRJ/robust" ]; then
+  cp -r "$PRJ/robust" "$B/stage/deck/robust"
+fi
 MANIFEST=$B/stage/android/AndroidManifest.xml
 sed -i "s/android:label=\"Agent Deck\"/android:label=\"$APP_LABEL\"/g" "$MANIFEST"
 if [ "$APP_ID" != "$SRC_ID" ]; then
@@ -77,6 +80,7 @@ step "Deck-Server-Archiv packen"
 find "$B/stage/deck" -type d -exec chmod 700 {} +
 find "$B/stage/deck" -type f -exec chmod 600 {} +
 chmod 700 "$B"/stage/deck/server/*.py "$B"/stage/deck/server/*.sh
+[ -f "$B/stage/deck/robust/deck-heal" ] && chmod 700 "$B/stage/deck/robust/deck-heal"
 tar --format=gnu --sort=name --owner=0 --group=0 --numeric-owner --mtime="@$EPOCH" \
     -cf - -C "$B/stage/deck" . | gzip -n -9 > "$B/assets/deck/deck-server.tar.gz"
 

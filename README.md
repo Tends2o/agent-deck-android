@@ -6,11 +6,20 @@
 
 Run **Antigravity**, **Claude Code**, **Codex**, **Grok**, **OpenCode**, **Hermes Agent**, and a full **Bash terminal** side-by-side inside a self-contained ARM64 Linux + tmux environment right on your phone — with live terminal streaming, structured Chat view, Git diff review, voice dictation, lock-screen status, and 9 languages.
 
-[![Platform](https://img.shields.io/badge/Platform-Android%208.0%2B%20(ARM64)-14B8A6?style=for-the-badge&logo=android&logoColor=white)](#building-from-source)
+[![Download APK](https://img.shields.io/badge/Download-APK%20v3.3.0-10B981?style=for-the-badge&logo=android&logoColor=white)](https://github.com/Tends2o/agent-deck-android/releases/latest)
+[![Platform](https://img.shields.io/badge/Platform-Android%208.0%2B%20(ARM64)-14B8A6?style=for-the-badge&logo=android&logoColor=white)](#install-apk)
 [![Agents](https://img.shields.io/badge/AI%20Agents-6%20Harnesses%20%2B%20Bash-3B82F6?style=for-the-badge)](#supported-agents--harnesses)
 [![Languages](https://img.shields.io/badge/Languages-9%20%2B%20Auto-FB923C?style=for-the-badge)](#multi-language-support)
 [![Privacy](https://img.shields.io/badge/Privacy-100%25%20Local%20%26%20BYOK-A78BFA?style=for-the-badge)](#security--privacy-model)
 [![License: MIT](https://img.shields.io/badge/License-MIT-F59E0B?style=for-the-badge)](LICENSE)
+
+<p>
+  <a href="https://github.com/Tends2o/agent-deck-android/releases/latest/download/AgentDeck-3.3.0.apk"><b>⬇ Download AgentDeck-3.3.0.apk (ARM64)</b></a>
+  &nbsp;·&nbsp;
+  <a href="https://github.com/Tends2o/agent-deck-android/releases/latest">GitHub Releases &amp; SHA-256</a>
+  &nbsp;·&nbsp;
+  <a href="#building-from-source">Build from Source</a>
+</p>
 
 <br>
 
@@ -212,7 +221,11 @@ flowchart LR
 
 ## Quick Start in 3 Minutes
 
-1. **Build & install the APK** (see [Building From Source](#building-from-source) below).
+<a id="install-apk"></a>
+
+1. **Download & install the ready-made APK** — grab the latest signed **`AgentDeck-3.3.0.apk`** directly from [GitHub Releases](https://github.com/Tends2o/agent-deck-android/releases/latest) (no build tools needed; if you prefer to compile it yourself, see [Building From Source](#building-from-source) below).
+   - Requirements: **Android 8.0+ (ARM64 / aarch64)**; allow *Install unknown apps* for your browser or file manager if prompted.
+   - You can verify the APK checksum against `SHA256SUMS.txt` on the release page.
 2. **Launch Agent Deck** — on first open, the app automatically unpacks its isolated Linux environment (`node`, `python3`, `git`, `tmux`, `clang`, `pkg`) and starts the local background service.
 3. **Install your coding agents** — tap the **Terminal** tile and run:
    ```bash
@@ -278,7 +291,7 @@ Agent Deck was hardened specifically for open-source distribution and safe day-t
 - **JDK 17+** (`javac`, `keytool`)
 - **Android SDK** (`aapt2`, `d8`, `zipalign`, `apksigner`, `android.jar`)
 - **Node.js 20+** and **Python 3**
-- **ARM64 bootstrap archive**: Place `bootstrap-aarch64.zip` or `bootstrap-minimal-aarch64.tar.gz` in `bootstrap/` (built from Termux bootstrap packages — `tools/build.sh` automatically rewrites internal package paths to match `APP_ID` in `build.conf`).
+- **ARM64 bootstrap archive**: Place `bootstrap-aarch64.tar.gz` in `bootstrap/` (built from Termux bootstrap packages — `tools/build.sh` automatically rewrites internal package paths to match `APP_ID` in `build.conf`).
 
 ### Build & Sign Your APK
 

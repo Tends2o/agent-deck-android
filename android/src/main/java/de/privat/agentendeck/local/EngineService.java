@@ -132,6 +132,7 @@ public class EngineService extends Service {
                 }
                 Engine.ensureDirs(this);
                 Engine.deployDeck(this);
+                Engine.deployRobust(this);
                 File fileLogFile = Engine.logFile(this);
                 fileLogFile.getParentFile().mkdirs();
                 if (fileLogFile.length() > 4194304) {
