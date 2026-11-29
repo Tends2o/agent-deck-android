@@ -262,7 +262,8 @@ export function publicSession(s) {
     nativeCache, lastScreen, infoCache, bridgeIdleTimer, modeTail,
     scrollSyncTimer, scrollSyncMaxTimer, scrollSyncBusy, scrollDesyncPending,
     forceScrollSync, lastSyncedHistory, lastSyncedLastHistLine, outputSeq,
-    lastInputAt,
+    lastInputAt, lastOutput, lastViewedAt, lastRealSubmitAt, lastUiCommandAt,
+    suppressOutputUntil, inputBuf,
     ...data
   } = s;
   return data;
@@ -411,9 +412,38 @@ export function tmuxAsync(s, args) {
   );
 }
 
-// Reads a visible terminal screen for the home-screen widget.
+// Normalizes a captured terminal screen before change hashing so volatile idle UI elements
+// (e.g. /usage "Refreshes in 4h 56m" countdowns, rotating tips, clocks, voice recording timers)
+// never look like active agent work.
+export function normalizeScreenForChange(text) {
+  const lines = String(text || '')
+    .split('\n')
+    .map(l => l.replace(/\s+$/, ''))
+    .map(l => {
+      const trimmed = l.trim();
+      if (!trimmed) return '';
+      if (/^(?:[└⎿●•✦]\s*)?Tip(?:[:\s]|$)/i.test(trimmed)) return '';
+      if (/^(?:[●○•]\s*)?Recording\s+\d{1,2}:\d{2}\b/i.test(trimmed)) return '[recording]';
+      if (/\b(?:Refreshes|Resets)\s+in\b/i.test(trimmed)) {
+        return l.replace(/(\b(?:Refreshes|Resets)\s+in\s+)(?:\d+\s*[wdhms]\s*)+/gi, '$1#');
+      }
+      if (/^Total\s+duration\s*\(wall\):/i.test(trimmed)) {
+        return 'Total duration (wall): #';
+      }
+      return l.replace(/\b\d{1,2}:\d{2}(?::\d{2})?\b/g, '##:##');
+    });
+  while (lines.length && !lines[0]) lines.shift();
+  while (lines.length && !lines[lines.length - 1]) lines.pop();
+  return lines.join('\n');
+}
+
+// Reads a visible terminal screen for the live status engine & home-screen widget.
 const frame = /^[\s│┃╹╻╰╭╮╯─━▀▄█▌▐░▒▓]+|[\s│┃╹╻╰╭╮╯─━▀▄█▌▐░▒▓]+$/g;
-const hints = /^(☤|\?|←|⏵⏵|shift\+tab|ctrl\+|esc |tab |enter |↑|⎿\s+Tip:|Tip:|✦ Tip:)/i;
+const hints = /^(☤|\?|←|⏵⏵|shift\+tab|ctrl\+|esc |tab |enter |↑|⎿\s+Tip:|Tip:|✦ Tip:|Keyboard:)/i;
+const NON_WORK_SPINNER_RE = /^(?:[*✻✶✳✢✽·●•◦⏺⠁-⣿◐◓◑◒]\s*)?(?:signing in|logging in|authenticat(?:ing|ion)|summoning\b|checking for updates|loading (?:usage|models?|quota|history|sessions?|settings?|config|skills?|mcps?|plugins?)|refreshing (?:usage|quota|models?)|fetching (?:usage|quota|models?)|recording\s+\d)/i;
+const DIALOG_OVERLAY_RE = /(?:↑\/↓|←\/→|\bpgup\/pgdown\b|\besc\s+(?:close|go back|to close|to discard)\b|\benter\s+(?:select|to select|to insert|to confirm)\b|\bkeyboard:\s*↑|\bswitch model\b|\bmodels\s*&\s*quota\b|\bweekly\s+limit\s+remaining\b|\bfive\s+hour\s+limit\s+remaining\b|\bsettings\s+status\s+config\s+usage\b|(?:^|\n)[●○•]\s*recording\s+\d{1,2}:\d{2}\b)/im;
+const DIALOG_CANCEL_LINE_RE = /(?:↑\/↓|←\/→|\benter\b|\bselect\b|\bnavigate\b|\bswitch\b|\bdiscard\b|\bgo back\b|\bclose\b|\bscroll\b|\bconfirm\b|\btab\s+to\b)/i;
+const STATUS_META_RE = /(?:\d+\s*[hms]\b|\besc\b|\bctrl\+c\b|\binterrupt\b|\bcancel\b|\btokens?\b|\bthought\b)/i;
 
 export function readScreen(text) {
   const lines = String(text || '')
@@ -428,28 +458,50 @@ export function readScreen(text) {
     }
   }
   const body = prompt >= 0 ? lines.slice(0, prompt) : lines;
-  const tail = lines.slice(-16).join('\n');
-  const nearBottom = lines.slice(-8).join('\n');
-  const belowPrompt = prompt >= 0 ? lines.slice(prompt + 1).join('\n') : lines.slice(-3).join('\n');
-  const input = /Do you want to (proceed|make this edit|create|allow)|Would you like to (run|proceed|make)|Allow (this|command|once)|Approve (this|command)|\[y\/N\]|\(y\/n\)|Yes, I trust this folder|Press enter to confirm|Allow tool/i.test(tail);
-  const spinnerBusy = body.slice(-4).some(l =>
-    /^[⠁-⣿◐◓◑◒]\s+\S/.test(l) ||
-    /^(?:[*✻✶✳✢✽·●•◦⏺⠁-⣿◐◓◑◒]\s*)?(?:Streaming|Generating|Thinking|Reasoning|Working|Running)(?:…|\.\.\.)\s*$/i.test(l)
+  const tailLines = lines.slice(-16);
+  const tail = tailLines.join('\n');
+  const nearBottomLines = lines.slice(-8);
+  const belowPromptLines = prompt >= 0 ? lines.slice(prompt + 1) : lines.slice(-3);
+  const belowPrompt = belowPromptLines.join('\n');
+
+  const uiOverlay = DIALOG_OVERLAY_RE.test(tail);
+  const isIdleChatPrompt = prompt >= 0 &&
+    /(?:\?\s+for\s+shortcuts|shift\+tab\s+to\s+cycle)/i.test(belowPrompt) &&
+    !/^[❯›>]\s*(?:\d+\.\s*)?(?:yes|no|allow|approve|always|once)\b/i.test(lines[prompt]);
+
+  const input = !isIdleChatPrompt && (
+    /Do you want to (proceed|make this edit|create|allow)|Would you like to (run|proceed|make)|Allow (this|command|once)|Approve (this|command)|Yes, I trust this folder|Press enter to confirm|Allow tool/i.test(tail) ||
+    tailLines.some(l => /(?:\[y\/n\]|\(y\/n\))\s*:?\s*$/i.test(l))
   );
-  const busy = /esc to interr|esc interrupt|ctrl\+c to (cancel|interrupt|stop)/i.test(nearBottom)
-    || /(?:^|\n)esc to cancel\b/i.test(belowPrompt)
-    || /^(?:streaming|generating)\b/im.test(belowPrompt)
-    || spinnerBusy;
+
+  const spinnerBusy = body.slice(-4).some(l =>
+    !NON_WORK_SPINNER_RE.test(l) && (
+      /^[⠁-⣿◐◓◑◒]\s+\S/.test(l) ||
+      /^(?:[*✻✶✳✢✽·●•◦⏺⠁-⣿◐◓◑◒]\s*)?(?:Streaming|Generating|Thinking|Reasoning|Working|Running)(?:…|\.\.\.)\s*$/i.test(l)
+    )
+  );
+
+  const hasInterruptHint = nearBottomLines.some(l =>
+    /esc to interr|esc interrupt|ctrl\+c to (cancel|interrupt|stop)/i.test(l) &&
+    !DIALOG_CANCEL_LINE_RE.test(l)
+  );
+  const hasEscCancelWork = !uiOverlay && belowPromptLines.some(l =>
+    /^esc to cancel\b/i.test(l) && !DIALOG_CANCEL_LINE_RE.test(l)
+  );
+  const hasStreamingBelow = !uiOverlay && /^(?:streaming|generating)\b/im.test(belowPrompt);
+
   let status = '', at = -1;
   for (let i = body.length - 1; i >= Math.max(0, body.length - 6) && !status; i--) {
+    if (NON_WORK_SPINNER_RE.test(body[i])) continue;
     const m = body[i].match(/^(?:[*✻✶✳✢✽·●•◦⏺⠁-⣿◐◓◑◒]\s*)?([A-Za-zÄÖÜäöüß][\wÄÖÜäöüß-]{2,30}(?:…|\.\.\.)|Working|Thinking|Reasoning|Running)\s*\(([^)]*)\)/);
-    if (m) {
+    if (m && STATUS_META_RE.test(m[2])) {
       status = (m[1] + ' ' + (m[2].match(/\d+h\s*\d+m|\d+m\s*\d+s|\d+s/)?.[0] || '')).trim();
       at = i;
     }
   }
   if (!status) {
     for (let i = body.length - 1; i >= Math.max(0, body.length - 4); i--) {
+      if (NON_WORK_SPINNER_RE.test(body[i])) continue;
       const m = body[i].match(/^[⠁-⣿◐◓◑◒]\s+(.+)$/);
       if (m) {
         status = m[1].trim();
@@ -458,10 +510,11 @@ export function readScreen(text) {
       }
     }
   }
+  const busy = hasInterruptHint || hasEscCancelWork || hasStreamingBelow || spinnerBusy || !!status;
   let detail = '';
   for (let i = (at >= 0 ? at : body.length) - 1; i >= 0 && !detail; i--) {
     const l = body[i];
-    if (/^[●•⏺✦⚡⏳⏩▶◆]\s*\S/.test(l) && !hints.test(l)) {
+    if (/^[●•⏺✦⚡⏳⏩▶◆]\s*\S/.test(l) && !hints.test(l) && !NON_WORK_SPINNER_RE.test(l)) {
       detail = l.replace(/^[●•⏺✦⚡⏳⏩▶◆]\s*/, '');
     }
   }
@@ -470,7 +523,8 @@ export function readScreen(text) {
       const l = body[i];
       if (
         !hints.test(l) &&
-        !/^[⎿└├(]|^\/[\w-]+ |^[~/][^ ]*$|^>_ |update available|^To get started|^Welcome to|ctrl\+|esc to|to run in background/i.test(l) &&
+        !DIALOG_CANCEL_LINE_RE.test(l) &&
+        !/^[⎿└├(]|^\/[\w-]+ |^[~/][^ ]*$|^>_ |update available|^To get started|^Welcome to|ctrl\+|esc to|to run in background|^auto\s*·/i.test(l) &&
         /[A-Za-zÄÖÜäöü]{3}/.test(l)
       ) {
         detail = l;
@@ -478,7 +532,7 @@ export function readScreen(text) {
     }
   }
   const cut = v => (v.length > 110 ? v.slice(0, 109) + '…' : v);
-  return { input, busy: busy || !!status, status: cut(status), detail: cut(detail) };
+  return { input, busy, uiOverlay, status: cut(status), detail: cut(detail) };
 }
 
 export const mime = p => ({

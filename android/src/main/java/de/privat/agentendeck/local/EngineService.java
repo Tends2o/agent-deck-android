@@ -210,7 +210,7 @@ public class EngineService extends Service {
                     }
 
                     int serverSeq = ov.optInt("eventSeq", 0);
-                    if (this.lastEventSeq < 0) {
+                    if (this.lastEventSeq < 0 || serverSeq < this.lastEventSeq) {
                         this.lastEventSeq = serverSeq;
                     } else {
                         JSONArray events = ov.optJSONArray("events");

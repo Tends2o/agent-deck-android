@@ -13,9 +13,13 @@ import {
   AGENTS, HOME, PREFIX, TMUX_BIN, ENV_BIN, ApiError, authOK, boundedNumber,
   agentArgs, safePath, defaultRoots, cleanPath, sanitizedEnv, safeLdPreload,
   publicSession, formatHexChunks, safeTmuxTarget, collectDescendants, hasModeSequence,
-  hasVisibleOutput, hasScrollDesync,
+  hasVisibleOutput, hasScrollDesync, normalizeScreenForChange,
   run, tmux, tmuxAsync, tmuxSocketArgs, readScreen, mime, decodeControlOutput
 } from './core.mjs';
+import {
+  STREAM_QUIET_MS, recordSubmit, trackTerminalInput, recordScreenSample,
+  computeSessionState, stepSessionTransition
+} from './activity.mjs';
 import { createSettingsStore } from './settings.mjs';
 import { serverT } from './i18n-server.mjs';
 
@@ -198,11 +202,11 @@ let sampling = null;
 let lastStatusSig = '';
 
 const PRESENCE_TTL_MS = 18000;
-const BUSY_SETTLE_MS = 1350;
-const ACTIVE_QUIET_MS = 5000;
 
 function updateWsPresence(ws, { clientId, visible, sessionId } = {}, now = Date.now()) {
   if (!ws) return;
+  const wasVisible = !!ws._visible;
+  const prevSessionId = ws._viewedSessionId || null;
   if (typeof clientId === 'string' && clientId.length <= 80) ws._clientId = clientId;
   if (typeof visible === 'boolean') ws._visible = visible;
   if (visible === false) {
@@ -213,6 +217,14 @@ function updateWsPresence(ws, { clientId, visible, sessionId } = {}, now = Date.
     ws._viewedSessionId = sessionId;
   }
   ws._presenceAt = now;
+  if (wasVisible && prevSessionId && (!ws._visible || ws._viewedSessionId !== prevSessionId)) {
+    const prevS = sessions.get(prevSessionId);
+    if (prevS) prevS.lastViewedAt = now;
+  }
+  if (ws._visible && ws._viewedSessionId) {
+    const curS = sessions.get(ws._viewedSessionId);
+    if (curS) curS.lastViewedAt = now;
+  }
 }
 
 function isClientForeground(ws, now = Date.now()) {
@@ -274,45 +286,19 @@ function pushEvent(evt) {
 }
 
 function computeSessionLive(s, now = Date.now()) {
-  const v = screens.get(s.id);
-  let state = 'ended';
-  if (s.state === 'running') {
-    let recentlyActive = false;
-    if (v?.hadBusy && !v.busy) {
-      const quietSince = Math.max(v.changed || 0, s.lastOutput || 0, v.busyEndedAt || 0);
-      recentlyActive = quietSince > 0 && (now - quietSince) < BUSY_SETTLE_MS;
-    } else {
-      recentlyActive =
-        (v?.changed && now - v.changed < ACTIVE_QUIET_MS) ||
-        (s.lastOutput && now - s.lastOutput < ACTIVE_QUIET_MS);
-    }
-    state = v?.input ? 'input' : (v?.busy || recentlyActive) ? 'working' : 'idle';
-  }
-  if (v) {
-    if (state === 'working' && !v.workingSince) v.workingSince = v.changed || s.lastOutput || now;
-    if (state !== 'working') v.workingSince = 0;
-  }
-  const status = state === 'ended' ? '' : v?.status || '';
-  const detail = state === 'ended' ? '' : v?.detail || '';
-  const since = state === 'working'
-    ? (v?.workingSince || now)
-    : state === 'ended'
-      ? (s.updated || s.created)
-      : (v?.changed || v?.since || now);
-  s.liveState = state;
-  s.liveStatus = status;
-  s.liveDetail = detail;
-  s.liveSince = since;
-  return { state, status, detail, since };
+  return computeSessionState(s, screens.get(s.id), now);
 }
 
 function evaluateTransitions(now = Date.now()) {
   const summary = [];
   for (const s of sessions.values()) {
     if (s.archived) { statusTrack.delete(s.id); continue; }
-    const vBefore = screens.get(s.id);
-    const seenBusy = !!vBefore?.busy || !!vBefore?.hadBusy;
-    const live = computeSessionLive(s, now);
+    const v = screens.get(s.id);
+    const beingViewed = isSessionBeingViewed(s.id, now);
+    const prev = statusTrack.get(s.id) || null;
+    const { live, track, notifyKind } = stepSessionTransition(prev, s, v, { now, beingViewed });
+    if (!prev) statusTrack.set(s.id, track);
+
     summary.push({
       id: s.id,
       liveState: live.state,
@@ -322,31 +308,10 @@ function evaluateTransitions(now = Date.now()) {
       state: s.state
     });
 
-    const prev = statusTrack.get(s.id);
-    if (!prev) {
-      statusTrack.set(s.id, {
-        state: live.state,
-        workingSince: live.state === 'working' ? now : 0,
-        hadBusy: live.state === 'working' && seenBusy,
-        lastNotifyAt: 0,
-        lastKind: ''
-      });
-      continue;
-    }
-
-    if (live.state === 'working') {
-      if (!prev.workingSince) prev.workingSince = now;
-      if (seenBusy) prev.hadBusy = true;
-    }
-
-    const a = AGENTS[s.agent] || { name: s.agent, alias: '?', color: '#14B8A6' };
-    const project = path.basename(s.cwd || '');
-    const cooldownOk = now - (prev.lastNotifyAt || 0) >= 20000;
-
-    if (prev.state !== 'input' && live.state === 'input' && (cooldownOk || prev.lastKind !== 'input')) {
-      if (!isSessionBeingViewed(s.id, now)) {
-        prev.lastNotifyAt = now;
-        prev.lastKind = 'input';
+    if (notifyKind) {
+      const a = AGENTS[s.agent] || { name: s.agent, alias: '?', color: '#14B8A6' };
+      const project = path.basename(s.cwd || '');
+      if (notifyKind === 'input') {
         pushEvent({
           sessionId: s.id,
           agent: s.agent,
@@ -360,60 +325,36 @@ function evaluateTransitions(now = Date.now()) {
           status: live.status || serverT(activeLang(), 'status_question'),
           detail: live.detail || serverT(activeLang(), 'detail_approval')
         });
+      } else if (notifyKind === 'done') {
+        pushEvent({
+          sessionId: s.id,
+          agent: s.agent,
+          agentName: a.name,
+          alias: a.alias,
+          color: a.color,
+          title: s.title,
+          project,
+          kind: 'done',
+          headline: serverT(activeLang(), 'agent_done', { name: a.name }),
+          status: serverT(activeLang(), 'status_ready'),
+          detail: live.detail || serverT(activeLang(), 'detail_done')
+        });
+      } else if (notifyKind === 'ended') {
+        pushEvent({
+          sessionId: s.id,
+          agent: s.agent,
+          agentName: a.name,
+          alias: a.alias,
+          color: a.color,
+          title: s.title,
+          project,
+          kind: 'ended',
+          headline: serverT(activeLang(), 'agent_ended', { name: a.name }),
+          status: serverT(activeLang(), 'status_ended'),
+          detail: serverT(activeLang(), 'detail_ended')
+        });
       }
-    } else if (prev.state === 'working' && live.state === 'idle') {
-      const workedMs = prev.workingSince ? now - prev.workingSince : 0;
-      const minWorkedMs = (prev.hadBusy || seenBusy) ? 2000 : 4000;
-      if (workedMs >= minWorkedMs && (cooldownOk || prev.lastKind !== 'done')) {
-        if (!isSessionBeingViewed(s.id, now)) {
-          prev.lastNotifyAt = now;
-          prev.lastKind = 'done';
-          pushEvent({
-            sessionId: s.id,
-            agent: s.agent,
-            agentName: a.name,
-            alias: a.alias,
-            color: a.color,
-            title: s.title,
-            project,
-            kind: 'done',
-            headline: serverT(activeLang(), 'agent_done', { name: a.name }),
-            status: serverT(activeLang(), 'status_ready'),
-            detail: live.detail || serverT(activeLang(), 'detail_done')
-          });
-        }
-      }
-      prev.workingSince = 0;
-      prev.hadBusy = false;
-    } else if (prev.state === 'working' && live.state === 'ended') {
-      const workedMs = prev.workingSince ? now - prev.workingSince : 0;
-      const minWorkedMs = (prev.hadBusy || seenBusy) ? 2000 : 4000;
-      if (workedMs >= minWorkedMs) {
-        if (!isSessionBeingViewed(s.id, now)) {
-          prev.lastNotifyAt = now;
-          prev.lastKind = 'ended';
-          pushEvent({
-            sessionId: s.id,
-            agent: s.agent,
-            agentName: a.name,
-            alias: a.alias,
-            color: a.color,
-            title: s.title,
-            project,
-            kind: 'ended',
-            headline: serverT(activeLang(), 'agent_ended', { name: a.name }),
-            status: serverT(activeLang(), 'status_ended'),
-            detail: serverT(activeLang(), 'detail_ended')
-          });
-        }
-      }
-      prev.workingSince = 0;
-      prev.hadBusy = false;
-    } else if (live.state !== 'working') {
-      prev.workingSince = 0;
-      prev.hadBusy = false;
     }
-    prev.state = live.state;
   }
 
   for (const id of statusTrack.keys()) {
@@ -433,7 +374,7 @@ async function sampleScreens() {
     const now = Date.now();
     for (const s of sessions.values()) {
       if (s.archived) { screens.delete(s.id); continue; }
-      const data = await infoAsync(s, 2500);
+      const data = await infoAsync(s, s.agent === 'shell' ? 1000 : 2500);
       const nextState = data[0] === '1' ? 'ended' : 'running';
       if (s.state !== nextState) {
         s.state = nextState;
@@ -442,32 +383,12 @@ async function sampleScreens() {
       if (s.state !== 'running') { screens.delete(s.id); continue; }
       let text;
       try { text = await tmuxAsync(s, ['capture-pane', '-p', '-t', s.target || (s.tmux + ':0.0')]); } catch { continue; }
-      const hash = crypto.createHash('sha1').update(text).digest('hex');
+      const normalized = normalizeScreenForChange(text);
+      const hash = crypto.createHash('sha1').update(normalized).digest('hex');
       const old = screens.get(s.id);
-      const hashChanged = !!old && old.hash !== hash;
-      const changed = !old ? 0 : hashChanged ? now : old.changed;
       const parsed = readScreen(text);
-      let hadBusy = false;
-      let busyEndedAt = 0;
-      if (parsed.busy) {
-        hadBusy = true;
-      } else if (old?.busy) {
-        hadBusy = true;
-        busyEndedAt = now;
-      } else if (old?.hadBusy && old.busyEndedAt && (!hashChanged || old.workingSince)) {
-        hadBusy = true;
-        busyEndedAt = old.busyEndedAt;
-      }
-      screens.set(s.id, {
-        hash,
-        changed,
-        sampled: now,
-        since: old?.since || now,
-        workingSince: old?.workingSince || 0,
-        hadBusy,
-        busyEndedAt,
-        ...parsed
-      });
+      const next = recordScreenSample(old, s, { hash, parsed, paneCommand: data[3] || '', now });
+      screens.set(s.id, next);
     }
     evaluateTransitions(Date.now());
   })().finally(() => { sampling = null; });
@@ -506,9 +427,9 @@ async function overview(sinceSeq = null) {
   if (!fresh) {
     const needsSecondSample = [...sessions.values()].some(s => {
       if (s.archived || s.state !== 'running') return false;
-      if (s.lastOutput && nowStart - s.lastOutput < ACTIVE_QUIET_MS) return false;
+      if (s.lastOutput && nowStart - s.lastOutput < STREAM_QUIET_MS) return false;
       const v = screens.get(s.id);
-      return !(v?.busy || v?.input);
+      return !(v?.busy || v?.shellBusy || v?.input);
     });
     if (needsSecondSample) {
       await new Promise(r => setTimeout(r, 700));
@@ -698,6 +619,7 @@ function resizeTerminal(s, size) {
   if (cols === s.cols && rows === s.rows) return false;
   s.cols = cols;
   s.rows = rows;
+  s.suppressOutputUntil = Date.now() + 1200;
   s.bridge?.resize?.(s.cols, s.rows);
   return true;
 }
@@ -794,6 +716,7 @@ function ensureCmdBridge(s) {
 function redrawTerminal(s) {
   const pty = s.bridge?.pty;
   if (s.socket === 'default' || !pty || !/^\/dev\/[\w/.-]+$/.test(pty)) return;
+  s.suppressOutputUntil = Date.now() + 1200;
   if (s.cmdBridge?.send(`refresh-client -t ${pty}`)) return;
   enqueueTmux(s, ['refresh-client', '-t', pty]);
 }
@@ -843,7 +766,8 @@ function spawnPtyBridge(s) {
     if (!data) return;
     s.outputSeq = (s.outputSeq || 0) + 1;
     const visible = hasVisibleOutput(data);
-    if (visible) s.lastOutput = Date.now();
+    const now = Date.now();
+    if (visible && now >= (s.suppressOutputUntil || 0)) s.lastOutput = now;
     broadcast(s, { type: 'output', data });
     watchMode(s, data);
     if (visible && hasScrollDesync(data, s.rows)) {
@@ -894,6 +818,7 @@ function connect(s) {
   if (!s.bridge && !exists(s)) return;
   if (!s.cmdBridge && s.state !== 'ended') s.cmdBridge = spawnCmdBridge(s);
   if (s.bridge) return;
+  s.suppressOutputUntil = Date.now() + 1200;
   if (s.socket === 'default') {
     const child = spawn(TMUX_BIN, ['-C', 'attach-session', '-f', 'ignore-size,read-only', '-t', '=' + s.tmux], {
       stdio: ['pipe', 'pipe', 'pipe'],
@@ -913,7 +838,8 @@ function connect(s) {
           const data = decoder.write(decodeControlOutput(line.subarray(header[0].length)));
           s.outputSeq = (s.outputSeq || 0) + 1;
           const visible = hasVisibleOutput(data);
-          if (visible) s.lastOutput = Date.now();
+          const now = Date.now();
+          if (visible && now >= (s.suppressOutputUntil || 0)) s.lastOutput = now;
           broadcast(s, { type: 'output', data });
           watchMode(s, data);
           if (visible && hasScrollDesync(data, s.rows)) {
@@ -1178,7 +1104,7 @@ function input(s, data) {
   refreshPaneStateIfStale(s, 4000);
   const clean = stripTermReplies(data);
   if (!clean) return;
-  if (clean.includes('\r') || clean.includes('\n')) s.lastInputAt = Date.now();
+  trackTerminalInput(s, clean, Date.now());
   const buf = Buffer.from(clean, 'utf8');
   const chunks = formatHexChunks(buf, 256);
   const safeTarget = safeTmuxTarget(s);
@@ -1210,7 +1136,7 @@ function input(s, data) {
 async function pastePrompt(s, text) {
   if (typeof text !== 'string' || Buffer.byteLength(text) > 512 * 1024) throw new ApiError(400, 'Nachricht zu groß.');
   if ((await infoAsync(s, 1500))[0] === '1') throw new ApiError(409, 'Diese Sitzung ist beendet. Im Verlauf fortsetzen.');
-  s.lastInputAt = Date.now();
+  s.inputBuf = text.trim().slice(0, 200);
   const temp = path.join(STATE, s.id + '.prompt-' + crypto.randomBytes(4).toString('hex'));
   await fsp.writeFile(temp, text, { mode: 0o600 });
   try {
@@ -1236,7 +1162,14 @@ function key(s, name) {
   };
   if (!Object.hasOwn(allowed, name)) throw new ApiError(400, 'Unbekannte Taste.');
   refreshPaneStateIfStale(s, 4000);
-  if (name === 'enter') s.lastInputAt = Date.now();
+  if (name === 'enter') {
+    recordSubmit(s, s.inputBuf || '', Date.now());
+    s.inputBuf = '';
+  } else if (name === 'escape' || name === 'ctrl-c' || name === 'rewind') {
+    s.inputBuf = '';
+  } else if (name === 'backspace') {
+    s.inputBuf = typeof s.inputBuf === 'string' ? s.inputBuf.slice(0, -1) : '';
+  }
   const keys = name === 'rewind' ? [allowed[name], 'Escape'] : [allowed[name]];
   const safeTarget = safeTmuxTarget(s);
   const cmdBridge = safeTarget ? ensureCmdBridge(s) : null;
@@ -2004,6 +1937,10 @@ wss.on('connection', ws => {
   });
   ws.on('close', () => {
     clearTimeout(timeout);
+    if (ws._visible && ws._viewedSessionId) {
+      const viewed = sessions.get(ws._viewedSessionId);
+      if (viewed) viewed.lastViewedAt = Date.now();
+    }
     if (selected) {
       selected.clients.delete(ws);
       scheduleBridgeIdle(selected);
