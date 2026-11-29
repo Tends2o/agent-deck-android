@@ -23,7 +23,7 @@ import {
 import { createSettingsStore } from './settings.mjs';
 import { serverT } from './i18n-server.mjs';
 
-const VERSION = process.env.DECK_VERSION || '3.3.0';
+const VERSION = process.env.DECK_VERSION || '3.3.1';
 const ROOT = fileURLToPath(new URL('../', import.meta.url));
 const STATE = process.env.DECK_STATE || path.join(ROOT, 'state');
 const PREFIX_PATH = '/agenten-deck';

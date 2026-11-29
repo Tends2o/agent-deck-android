@@ -2880,7 +2880,7 @@ async function openSettingsModal() {
         <p class="form-help">${t('conn_local_help', { url: esc(window.DECK_DEFAULT_URL || '127.0.0.1:8805') })}</p>
         <div class="form-actions"><button class="btn accent" type="submit">${esc(t('btn_connect'))}</button></div>
       </form>
-      <p class="form-help">${t('settings_about_line', { version: esc(config?.version || '3.3.0') })}</p>
+      <p class="form-help">${t('settings_about_line', { version: esc(config?.version || '3.3.1') })}</p>
       <div class="menu-list" style="margin-top:10px">
         <button type="button" id="show-all-sessions">${esc(t('btn_show_sessions'))}</button>
         ${window.Android && Android.pinWidget ? `<button type="button" id="pin-widget">${esc(t('btn_pin_widget'))}</button>` : ''}
