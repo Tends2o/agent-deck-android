@@ -1,0 +1,32 @@
+ ▐▛███▛█   Claude Code v2.1.337
+▝▜██████▀  Opus 5.5 · Claude Max
+ ▝▝   ▝▝   /tmp/work-project
+
+
+❯ Invoke the AskUserQuestion tool with 2 questions in the questions array: Question 1 (header
+  "Mode", question "Which mode?", multiSelect false, options Fast and Safe); Question 2 (header
+  "Flags", question "Pick flags?", multiSelect true, options Verbose and Color).
+────────────────────────────────────────────────────────────────────────────────────────────────
+←  ☒ Mode  ☐ Flags  ✔ Submit  →
+
+Pick flags?
+
+❯ 1. [ ] Verbose
+         Enable detailed output
+  2. [ ] Color
+         Enable colored output
+  3. [ ] Type something
+     Submit
+────────────────────────────────────────────────────────────────────────────────────────────────
+  4. Chat about this
+
+Enter to select · Tab/Arrow keys to navigate · Esc to cancel
+
+
+
+
+
+
+
+
+

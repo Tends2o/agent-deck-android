@@ -1,0 +1,6 @@
+{"type":"system","timestamp":"2026-12-06T12:00:00.000Z","content":"System instructions"}
+{"type":"user","timestamp":"2026-12-06T12:00:01.000Z","content":[{"type":"text","text":"Liste alle Dateien auf"}]}
+{"type":"reasoning","timestamp":"2026-12-06T12:00:01.400Z","summary":[{"type":"summary_text","text":"Ich fuehre ls -la im Projektordner aus."}]}
+{"type":"assistant","timestamp":"2026-12-06T12:00:01.800Z","model_id":"grok-4","content":"","tool_calls":[{"id":"gk_call_1","type":"function","function":{"name":"bash","arguments":"{\"command\":\"ls -la\",\"description\":\"Projektdateien auflisten\"}"}}]}
+{"type":"tool_result","timestamp":"2026-12-06T12:00:02.000Z","tool_call_id":"gk_call_1","content":"README.md\nsrc/app.js"}
+{"type":"assistant","timestamp":"2026-12-06T12:00:02.500Z","model_id":"grok-4","content":"Hier sind die gefundenen Dateien: README.md und src/app.js."}

@@ -23,7 +23,9 @@ const STRINGS = {
     invalid_endpoint: 'Custom endpoint must use https:// or local http://127.0.0.1 / localhost.',
     invalid_key: 'Invalid API key value.',
     recording_too_long: 'Recording is too long (max 12 MB).',
-    wav_expected: '16 kHz WAV audio expected.'
+    wav_expected: '16 kHz WAV audio expected.',
+    media_new_in_step: 'New images in this step',
+    browser_offline: 'Browser is not open.'
   },
   de: {
     waiting_input: '{name} wartet auf Eingabe',
@@ -47,7 +49,9 @@ const STRINGS = {
     invalid_endpoint: 'Benutzerdefinierter Endpunkt muss https:// oder lokales http://127.0.0.1 / localhost verwenden.',
     invalid_key: 'Ungültiger API-Key.',
     recording_too_long: 'Aufnahme ist zu lang (max. 12 MB).',
-    wav_expected: '16-kHz-WAV erwartet.'
+    wav_expected: '16-kHz-WAV erwartet.',
+    media_new_in_step: 'Neue Bilder in diesem Schritt',
+    browser_offline: 'Browser ist nicht geöffnet.'
   },
   es: {
     waiting_input: '{name} espera tu respuesta',
@@ -71,7 +75,9 @@ const STRINGS = {
     invalid_endpoint: 'El endpoint personalizado debe usar https:// o http://127.0.0.1 / localhost.',
     invalid_key: 'Clave API no válida.',
     recording_too_long: 'La grabación es demasiado larga (máx. 12 MB).',
-    wav_expected: 'Se esperaba audio WAV de 16 kHz.'
+    wav_expected: 'Se esperaba audio WAV de 16 kHz.',
+    media_new_in_step: 'Imágenes nuevas en este paso',
+    browser_offline: 'El navegador no está abierto.'
   },
   fr: {
     waiting_input: '{name} attend une réponse',
@@ -95,7 +101,9 @@ const STRINGS = {
     invalid_endpoint: 'Le point de terminaison doit utiliser https:// ou http://127.0.0.1 / localhost.',
     invalid_key: 'Clé API invalide.',
     recording_too_long: 'Enregistrement trop long (max 12 Mo).',
-    wav_expected: 'Audio WAV 16 kHz attendu.'
+    wav_expected: 'Audio WAV 16 kHz attendu.',
+    media_new_in_step: 'Nouvelles images à cette étape',
+    browser_offline: 'Le navigateur n’est pas ouvert.'
   },
   it: {
     waiting_input: '{name} attende un input',
@@ -119,7 +127,9 @@ const STRINGS = {
     invalid_endpoint: 'L’endpoint personalizzato deve usare https:// o http://127.0.0.1 / localhost.',
     invalid_key: 'Chiave API non valida.',
     recording_too_long: 'Registrazione troppo lunga (max 12 MB).',
-    wav_expected: 'Richiesto audio WAV a 16 kHz.'
+    wav_expected: 'Richiesto audio WAV a 16 kHz.',
+    media_new_in_step: 'Nuove immagini in questo passaggio',
+    browser_offline: 'Il browser non è aperto.'
   },
   pt: {
     waiting_input: '{name} aguarda entrada',
@@ -143,7 +153,9 @@ const STRINGS = {
     invalid_endpoint: 'O endpoint personalizado deve usar https:// ou http://127.0.0.1 / localhost.',
     invalid_key: 'Chave API inválida.',
     recording_too_long: 'Gravação muito longa (máx. 12 MB).',
-    wav_expected: 'Áudio WAV de 16 kHz esperado.'
+    wav_expected: 'Áudio WAV de 16 kHz esperado.',
+    media_new_in_step: 'Novas imagens nesta etapa',
+    browser_offline: 'O navegador não está aberto.'
   },
   tr: {
     waiting_input: '{name} yanıt bekliyor',
@@ -167,7 +179,9 @@ const STRINGS = {
     invalid_endpoint: 'Özel adres https:// veya yerel http://127.0.0.1 / localhost kullanmalıdır.',
     invalid_key: 'Geçersiz API anahtarı.',
     recording_too_long: 'Kayıt çok uzun (maks. 12 MB).',
-    wav_expected: '16 kHz WAV ses dosyası bekleniyor.'
+    wav_expected: '16 kHz WAV ses dosyası bekleniyor.',
+    media_new_in_step: 'Bu adımdaki yeni görseller',
+    browser_offline: 'Tarayıcı açık değil.'
   },
   ja: {
     waiting_input: '{name} が入力を待っています',
@@ -191,7 +205,9 @@ const STRINGS = {
     invalid_endpoint: 'カスタムエンドポイントは https:// またはローカルの http://127.0.0.1 / localhost のみ指定できます。',
     invalid_key: 'APIキーが無効です。',
     recording_too_long: '録音が長すぎます（最大 12 MB）。',
-    wav_expected: '16 kHz WAV音声が必要です。'
+    wav_expected: '16 kHz WAV音声が必要です。',
+    media_new_in_step: 'このステップの新しい画像',
+    browser_offline: 'ブラウザが開いていません。'
   },
   zh: {
     waiting_input: '{name} 正在等待输入',
@@ -215,7 +231,9 @@ const STRINGS = {
     invalid_endpoint: '自定义端点必须使用 https:// 或本地 http://127.0.0.1 / localhost。',
     invalid_key: 'API 密钥无效。',
     recording_too_long: '录音过长（最大 12 MB）。',
-    wav_expected: '需要 16 kHz WAV 音频。'
+    wav_expected: '需要 16 kHz WAV 音频。',
+    media_new_in_step: '此步骤中的新图像',
+    browser_offline: '浏览器未打开。'
   }
 };
 

@@ -7,7 +7,8 @@
   <meta name="color-scheme" content="dark">
   <title>Agent Deck Local</title>
   <link rel="stylesheet" href="vendor/xterm.css">
-  <link rel="stylesheet" href="style.css?v=330">
+  <link rel="stylesheet" href="style.css?v=350">
+  <link rel="stylesheet" href="chat/chat.css?v=350">
 </head>
 <body>
 <header id="header">
@@ -92,11 +93,12 @@
     </div>
     <div id="session-strip"></div>
     <nav class="view-tabs" id="view-tabs">
+      <button data-view="chat" id="tab-chat" data-i18n="tab_chat">Chat</button>
       <button data-view="terminal" class="active"><span data-i18n="tab_terminal">Terminal</span> <i class="live-dot"></i></button>
-      <button data-view="chat" data-i18n="tab_chat">Chat</button>
       <button data-view="files" data-i18n="tab_files">Files</button>
       <button data-view="changes" data-i18n="tab_changes">Changes</button>
       <button data-view="preview" data-i18n="tab_preview">Preview</button>
+      <button data-view="browser" id="tab-browser"><span data-i18n="tab_browser">Browser</span> <i class="browser-dot" id="browser-dot" hidden></i></button>
     </nav>
     <div id="view-content">
       <section id="terminal-view">
@@ -127,11 +129,19 @@
           <div class="chat-search-wrap">
             <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="11" cy="11" r="7"/><line x1="21" y1="21" x2="16.65" y2="16.65"/></svg>
             <input type="search" id="chat-search" data-i18n-placeholder="chat_search_placeholder" data-i18n-aria="chat_search_placeholder" placeholder="Search in chat…" aria-label="Search in chat">
+            <span id="chat-search-nav" class="chat-search-nav" hidden>
+              <span id="chat-search-count"></span>
+              <button type="button" id="chat-search-prev" data-i18n-aria="chat2_search_prev" aria-label="Previous match">↑</button>
+              <button type="button" id="chat-search-next" data-i18n-aria="chat2_search_next" aria-label="Next match">↓</button>
+            </span>
           </div>
+          <button type="button" id="chat-drawer-btn" class="chat-tool-pill" data-i18n="interact_drawer_btn" data-i18n-title="interact_drawer_title" title="Live terminal">▤ Term</button>
+          <button type="button" id="chat-gallery-btn" class="chat-tool-pill" hidden data-i18n-title="media_gallery_title" title="Session images"></button>
           <button type="button" id="toggle-chat-steps" class="chat-tool-pill" aria-pressed="false" data-i18n="chat_steps_btn" data-i18n-title="chat_steps_title" title="Show or hide tool and reasoning steps">Steps</button>
           <button type="button" id="export-chat" class="chat-tool-pill" data-i18n="chat_export_btn" data-i18n-title="chat_export_title" title="Export chat">↓ Export</button>
         </div>
         <div id="chat-messages"></div>
+        <div id="chat2" class="chat2" hidden></div>
         <div id="chat-live-bar" class="chat-live-bar" hidden></div>
         <div id="chat-note" class="dim"></div>
       </section>
@@ -173,6 +183,16 @@
             <button class="btn accent" type="submit" data-i18n="preview_open">Open preview ↗</button>
           </form>
           <button id="start-preview" class="text-button" data-i18n="preview_ask_agent">Ask agent to start the dev server</button>
+        </div>
+      </section>
+
+      <section id="browser-view" hidden>
+        <div id="browser-stage" class="browser-stage">
+          <div class="pane-empty browser-fallback" id="browser-fallback" hidden>
+            <span class="preview-glyph" aria-hidden="true">🌐</span>
+            <h3 data-i18n="browser_native_only_title">Native Android Browser</h3>
+            <p data-i18n="browser_native_only_desc">The integrated live browser runs natively inside the Agent Deck Android app.</p>
+          </div>
         </div>
       </section>
     </div>
@@ -250,6 +270,9 @@
         </button>
       </div>
 
+      <div id="chat-interact" class="c2-interact-host" hidden></div>
+      <div id="chat-composer" class="chat-composer" hidden></div>
+
       <div class="dock-recording" id="dock-recording" hidden>
         <span class="rec-indicator" aria-hidden="true"></span>
         <span class="rec-timer" id="rec-timer">00:00</span>
@@ -262,6 +285,7 @@
         </button>
       </div>
     </div>
+    <div id="chat-term-drawer" class="c2-drawer-backdrop" hidden></div>
   </section>
 </main>
 
@@ -283,9 +307,17 @@
 <script src="vendor/web-links.js"></script>
 <script src="vendor/marked.js"></script>
 <script src="vendor/purify.js"></script>
-<script src="i18n.js?v=330"></script>
-<script src="deck-term.js?v=330"></script>
+<script src="i18n.js?v=350"></script>
+<script src="deck-term.js?v=350"></script>
 <script src="deck-config.js"></script>
-<script src="app.js?v=330"></script>
+<script src="app.js?v=350"></script>
+<script defer src="chat/chat-store.js?v=350"></script>
+<script defer src="chat/chat-tools.js?v=350"></script>
+<script defer src="chat/chat-media.js?v=350"></script>
+<script defer src="chat/chat-select.js?v=350"></script>
+<script defer src="chat/chat-annotate.js?v=350"></script>
+<script defer src="chat/chat-render.js?v=350"></script>
+<script defer src="chat/chat-composer.js?v=350"></script>
+<script defer src="chat/chat-interact.js?v=350"></script>
 </body>
 </html>

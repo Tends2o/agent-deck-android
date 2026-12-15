@@ -5,31 +5,96 @@ import fsp from 'node:fs/promises';
 import path from 'node:path';
 import crypto from 'node:crypto';
 import {execFile,spawn} from 'node:child_process';
+import {performance} from 'node:perf_hooks';
 import {StringDecoder} from 'node:string_decoder';
 import {fileURLToPath} from 'node:url';
 import {WebSocketServer} from 'ws';
 import Busboy from 'busboy';
 import {
-  AGENTS, HOME, PREFIX, TMUX_BIN, ENV_BIN, ApiError, authOK, boundedNumber,
+  AGENTS, HOME, PREFIX, TMUX_BIN, TMUX_SOCKET, ENV_BIN, ApiError, authOK, boundedNumber,
   agentArgs, safePath, defaultRoots, cleanPath, sanitizedEnv, safeLdPreload,
   publicSession, formatHexChunks, safeTmuxTarget, collectDescendants, hasModeSequence,
   hasVisibleOutput, hasScrollDesync, normalizeScreenForChange,
-  run, tmux, tmuxAsync, tmuxSocketArgs, readScreen, mime, decodeControlOutput
+  runAsync, tmuxAsync, tmuxSocketArgs, readScreen, mime, decodeControlOutput, setProcHook
 } from './core.mjs';
 import {
-  STREAM_QUIET_MS, recordSubmit, trackTerminalInput, recordScreenSample,
+  BUSY_SETTLE_MS, STREAM_QUIET_MS, recordSubmit, trackTerminalInput, recordScreenSample,
   computeSessionState, stepSessionTransition
 } from './activity.mjs';
 import { createSettingsStore } from './settings.mjs';
 import { serverT } from './i18n-server.mjs';
+import { createNativeBrowserProxy } from './native-browser-proxy.mjs';
+import { createPerf, normalizeRoute } from './perf.mjs';
+import { rotateTermLog, streamTermLog } from './termlog.mjs';
+import { createBlobStore } from './blobs.mjs';
+import { createTranscriptHub } from './transcripts.mjs';
+import { createOutbox } from './outbox.mjs';
+import { parseInteraction, parseVoiceState, buildAnswerPlan } from './interaction.mjs';
 
-const VERSION = process.env.DECK_VERSION || '3.3.1';
+const RG_BIN = fs.existsSync(path.join(PREFIX, 'bin', 'rg')) ? path.join(PREFIX, 'bin', 'rg') : 'rg';
+
+const VERSION = process.env.DECK_VERSION || '3.5.0';
 const ROOT = fileURLToPath(new URL('../', import.meta.url));
 const STATE = process.env.DECK_STATE || path.join(ROOT, 'state');
 const PREFIX_PATH = '/agenten-deck';
 const PORT = Number(process.env.DECK_PORT || 8795);
 const PREVIEW_PORT = Number(process.env.DECK_PREVIEW_PORT || 8796);
 const PTY_BRIDGE = path.join(ROOT, 'server', 'pty-bridge.py');
+const NO_USAGE = process.env.DECK_NO_USAGE === '1';
+const TERMLOG_MAX_BYTES = boundedNumber(process.env.DECK_TERMLOG_MAX, 1024, 1024 * 1024 * 1024, 8 * 1024 * 1024);
+const SOFT_SNAP_MIN_MS = 1500;
+const ALLOWED_VIEWS = new Set(['chat', 'terminal', 'files', 'changes', 'preview', 'browser']);
+const ASSETS_DIR = path.join(ROOT, 'app', 'src', 'main', 'assets');
+
+function computeAssetVersion(assetsDir, version) {
+  const h = crypto.createHash('sha1');
+  h.update(String(version || ''));
+  const list = [];
+  function walk(dir, relBase) {
+    let entries;
+    try { entries = fs.readdirSync(dir, { withFileTypes: true }); } catch { return; }
+    for (const e of entries) {
+      if (e.name.startsWith('.')) continue;
+      const rel = relBase ? relBase + '/' + e.name : e.name;
+      if (e.isDirectory()) {
+        if (rel === 'vendor') continue;
+        walk(path.join(dir, e.name), rel);
+      } else if (e.isFile()) {
+        try {
+          const st = fs.statSync(path.join(dir, e.name));
+          list.push(`${rel}:${st.size}:${Math.floor(st.mtimeMs)}`);
+        } catch {}
+      }
+    }
+  }
+  walk(assetsDir, '');
+  list.sort();
+  h.update(list.join('\n'));
+  return `${version}-${h.digest('hex').slice(0, 10)}`;
+}
+const ASSET_VERSION = computeAssetVersion(ASSETS_DIR, VERSION);
+let shuttingDown = false;
+
+const perf = createPerf();
+if (perf.enabled) {
+  setProcHook((cmd, args = []) => {
+    const base = path.basename(String(cmd || ''));
+    if (base === 'tmux' || cmd === TMUX_BIN) {
+      let sub = 'other';
+      for (let i = 0; i < args.length; i++) {
+        const a = args[i];
+        if (a === '-L' || a === '-f' || a === '-S' || a === '-t') { i++; continue; }
+        if (typeof a === 'string' && a.startsWith('-')) continue;
+        sub = String(a || 'other');
+        break;
+      }
+      const key = ['capture-pane', 'display-message', 'has-session', 'send-keys'].includes(sub) ? sub : 'other';
+      perf.countProc('tmux ' + key);
+    } else {
+      perf.countProc(base);
+    }
+  });
+}
 
 fs.mkdirSync(STATE, { recursive: true, mode: 0o700 });
 const settingsStore = createSettingsStore(STATE);
@@ -48,8 +113,225 @@ function resolveToken() {
 }
 
 const TOKEN = resolveToken();
+const nativeBrowser = createNativeBrowserProxy({
+  stateDir: STATE,
+  token: TOKEN,
+  onStatus: st => broadcastAll({ type: 'browser:status', status: st })
+});
 const sessions = new Map();
 const previews = new Map();
+
+const blobStore = createBlobStore({
+  stateDir: STATE,
+  safePathFn: p => safePath(p)
+});
+
+const transcriptHub = createTranscriptHub({
+  STATE,
+  HOME,
+  log: msg => console.log('[hub]', msg),
+  perf,
+  blobStore,
+  allowFileFn: (s, p) => filePath(s, p),
+  isSessionWorking: id => sessions.get(id)?.liveState === 'working',
+  getAllSessions: () => [...sessions.values()],
+  onSessionSwitch: (s, newNativeId) => {
+    s.nativeId = newNativeId;
+    save();
+  }
+});
+
+const outbox = createOutbox({
+  stateDir: STATE,
+  onChange: (sessionId, entries) => {
+    broadcastChatSubs(sessionId, { type: 'chat:outbox', id: sessionId, entries });
+  },
+  sendFn: async (sessionId, entry) => {
+    const s = sessions.get(sessionId);
+    if (!s) throw new Error('Sitzung nicht gefunden.');
+    if (s.state === 'ended' || (await infoAsync(s, 1000))[0] === '1') {
+      throw new Error('Sitzung beendet.');
+    }
+    transcriptHub.notePromptSent(s.id, entry.text);
+    await pastePrompt(s, entry.text);
+    const pasteDelay = Math.min(200, 60 + Math.floor(String(entry.text || '').length / 2000) * 20);
+    await new Promise(r => setTimeout(r, pasteDelay));
+    key(s, 'enter');
+    append(s, { type: 'prompt', text: entry.text, clientMsgId: entry.clientMsgId });
+    s.updated = Date.now();
+    s.lastInputAt = Date.now();
+    save();
+    scheduleFastSample(350);
+    return { immediateDeliver: !transcriptHub.hasAdapter(s.agent) };
+  }
+});
+
+function broadcastChatSubs(sessionId, msg) {
+  const raw = JSON.stringify(msg);
+  const bytes = Buffer.byteLength(raw);
+  for (const ws of wss.clients) {
+    if (ws.readyState !== 1 || !ws._authed || !ws._chatSubs?.has(sessionId)) continue;
+    if (ws.bufferedAmount > 4 * 1024 * 1024) continue;
+    try {
+      ws.send(raw);
+      perf.countWsOut(msg.type, bytes, ws._view || 'terminal');
+    } catch {}
+  }
+}
+
+function interactionMetaKey(inter) {
+  if (!inter) return '';
+  return `${inter.sig}:${inter.kind}:${inter.toolCallId || ''}:${inter.questions?.length || 0}:${inter.plan ? inter.plan.length : 0}`;
+}
+
+function clearSessionInteraction(s) {
+  if (!s?.rt) return;
+  if (s.rt.interaction) {
+    s.rt.interaction = null;
+    broadcastChatSubs(s.id, { type: 'chat:interaction', id: s.id, interaction: null });
+  }
+}
+
+function syncSessionInteraction(s, rawText, parsed) {
+  if (!s) return null;
+  s.rt ||= {};
+  if (typeof rawText === 'string') {
+    s.rt.lastRawScreen = rawText;
+    s.rt.lastParsedScreen = parsed || s.rt.lastParsedScreen || null;
+  }
+  if (s.agent === 'shell' || s.state !== 'running') {
+    clearSessionInteraction(s);
+    return null;
+  }
+  const pendingTool = transcriptHub.hasAdapter(s.agent) ? transcriptHub.pendingToolItem(s.id) : null;
+  const nextInt = parseInteraction(rawText, parsed, pendingTool);
+  if (nextInt && nextInt.kind === 'plan' && transcriptHub.hasAdapter(s.agent)) {
+    const filePlan = transcriptHub.latestPlanContent(s.id);
+    if (filePlan && (!nextInt.plan || filePlan.length > nextInt.plan.length)) {
+      nextInt.plan = filePlan;
+    }
+  }
+  if (nextInt && nextInt.kind !== 'overlay' && parsed) {
+    parsed.input = true;
+  }
+  const prevKey = interactionMetaKey(s.rt.interaction);
+  const nextKey = interactionMetaKey(nextInt);
+  s.rt.interaction = nextInt;
+  if (prevKey !== nextKey) {
+    broadcastChatSubs(s.id, { type: 'chat:interaction', id: s.id, interaction: nextInt });
+  }
+  return nextInt;
+}
+
+function voiceStateKey(v) {
+  if (!v || !v.active) return '';
+  return `${v.sig || ''}:${v.mode || ''}:${v.phase || ''}:${v.muted ? 1 : 0}`;
+}
+
+function clearSessionVoice(s) {
+  if (!s?.rt) return;
+  if (s.rt.voice) {
+    const wasActive = !!s.rt.voice.active;
+    s.rt.voice = null;
+    broadcastChatSubs(s.id, { type: 'chat:voice', id: s.id, voice: null });
+    broadcast(s, { type: 'chat:voice', id: s.id, voice: null });
+    if (wasActive && transcriptHub.hasAdapter(s.agent)) {
+      transcriptHub.refresh(s).catch(() => {});
+    }
+  }
+}
+
+function syncSessionVoice(s, rawText) {
+  if (!s) return null;
+  s.rt ||= {};
+  if (s.agent !== 'antigravity' || s.state !== 'running') {
+    clearSessionVoice(s);
+    return null;
+  }
+  const prev = s.rt.voice || null;
+  const parsed = parseVoiceState(rawText);
+  const next = parsed
+    ? {
+        ...parsed,
+        startedAt: (prev?.active && prev.mode === parsed.mode && prev.startedAt) ? prev.startedAt : Date.now()
+      }
+    : null;
+  const prevKey = voiceStateKey(prev);
+  const nextKey = voiceStateKey(next);
+  s.rt.voice = next;
+  if (prevKey !== nextKey) {
+    const payload = { type: 'chat:voice', id: s.id, voice: next };
+    broadcastChatSubs(s.id, payload);
+    broadcast(s, payload);
+    if (prev?.active && !next?.active && transcriptHub.hasAdapter(s.agent)) {
+      setTimeout(() => transcriptHub.refresh(s).catch(() => {}), 350).unref?.();
+      setTimeout(() => transcriptHub.refresh(s).catch(() => {}), 1400).unref?.();
+    }
+  }
+  return next;
+}
+
+function applyTurnEndSettle(s, next, now) {
+  if (s?.rt?.lastTurnEndAt && s.rt.lastTurnEndAt >= (s.lastRealSubmitAt || 0) && next && !next.busy && !next.shellBusy && !next.input) {
+    next.changeCount = 0;
+    next.firstChangeAt = 0;
+    next.lastChangeAt = 0;
+    if (next.hadBusy && next.busyEndedAt) {
+      next.busyEndedAt = Math.min(next.busyEndedAt, now - BUSY_SETTLE_MS);
+    }
+  }
+}
+
+let fastSampleTimer = null;
+function scheduleFastSample(delayMs = 100) {
+  if (shuttingDown || fastSampleTimer) return;
+  fastSampleTimer = setTimeout(() => {
+    fastSampleTimer = null;
+    if (!shuttingDown) sampleScreens().catch(() => {});
+  }, delayMs);
+  fastSampleTimer.unref?.();
+}
+
+transcriptHub.on('items', (sessionId, items, rev) => {
+  broadcastChatSubs(sessionId, { type: 'chat:items', id: sessionId, rev, items });
+  const s = sessions.get(sessionId);
+  if (s?.rt?.interaction && s.rt.lastRawScreen && items.some(it => it.kind === 'tool')) {
+    syncSessionInteraction(s, s.rt.lastRawScreen, s.rt.lastParsedScreen);
+  }
+  if (s && s.state === 'running' && items.some(it => (it.kind === 'tool' && it.tool?.status === 'pending') || it.kind === 'turn-end')) {
+    scheduleFastSample(100);
+  }
+});
+
+transcriptHub.on('user-item', (sessionId, item) => {
+  outbox.onUserItem(sessionId, item);
+});
+
+transcriptHub.on('queue', (sessionId, op) => {
+  outbox.onQueueOperation(sessionId, op);
+});
+
+transcriptHub.on('meta', (sessionId, meta) => {
+  const s = sessions.get(sessionId);
+  if (s && meta?.aiTitle && !s.titleCustom) {
+    const nextTitle = String(meta.aiTitle).slice(0, 120);
+    if (nextTitle && s.title !== nextTitle) {
+      s.title = nextTitle;
+      save();
+      broadcast(s, { type: 'session', session: publicSession(s) });
+    }
+  }
+  broadcastChatSubs(sessionId, { type: 'chat:meta', id: sessionId, meta });
+});
+
+transcriptHub.on('turn-end', sessionId => {
+  const s = sessions.get(sessionId);
+  if (!s) return;
+  s.rt ||= {};
+  s.rt.lastTurnEndAt = Date.now();
+  scheduleFastSample(100);
+  captureTurnArtifactImages(s).catch(() => {});
+});
 
 let schedules = [];
 try { schedules = JSON.parse(fs.readFileSync(path.join(STATE, 'schedules.json'), 'utf8')); } catch {}
@@ -61,35 +343,35 @@ function saveSchedules() {
 
 try {
   for (const s of JSON.parse(fs.readFileSync(path.join(STATE, 'sessions.json'), 'utf8'))) {
-    if (Object.hasOwn(AGENTS, s.agent)) sessions.set(s.id, { ...s, clients: new Set() });
+    if (Object.hasOwn(AGENTS, s.agent)) sessions.set(s.id, { ...s, clients: new Set(), rt: { lastArtifactsSig: '' } });
   }
 } catch (e) {
   if (e.code !== 'ENOENT') throw e;
+}
+
+let sessionsChangedTimer = null;
+function scheduleSessionsChanged() {
+  if (shuttingDown || sessionsChangedTimer) return;
+  sessionsChangedTimer = setTimeout(() => {
+    sessionsChangedTimer = null;
+    if (!shuttingDown) broadcastAll({ type: 'sessions:changed' });
+  }, 500);
+  sessionsChangedTimer.unref?.();
 }
 
 function save() {
   const p = path.join(STATE, 'sessions.json');
   fs.writeFileSync(p + '.tmp', JSON.stringify([...sessions.values()].map(publicSession), null, 2), { mode: 0o600 });
   fs.renameSync(p + '.tmp', p);
+  scheduleSessionsChanged();
 }
 
 function append(s, event) {
   fs.appendFileSync(path.join(STATE, s.id + '.jsonl'), JSON.stringify({ ...event, time: Date.now() }) + '\n', { mode: 0o600 });
 }
 
-function exists(s) {
-  try { tmux(s, ['has-session', '-t', '=' + s.tmux]); return true; } catch { return false; }
-}
-
-function info(s) {
-  try {
-    const fields = tmux(s, ['display-message', '-p', '-t', s.target || (s.tmux + ':0.0'), '#{pane_dead}\t#{pane_current_path}\t#{pane_id}\t#{pane_current_command}\t#{session_name}\t#{pane_pid}']).trim().split('\t');
-    if (/^[01]$/.test(fields[0]) && /^%\d+$/.test(fields[2]) && fields[4] === s.tmux) {
-      s.infoCache = { at: Date.now(), fields };
-      return fields;
-    }
-  } catch {}
-  return ['1', s.cwd, '', '', '', ''];
+async function existsAsync(s) {
+  try { await tmuxAsync(s, ['has-session', '-t', '=' + s.tmux]); return true; } catch { return false; }
 }
 
 async function infoAsync(s, maxAgeMs = 2000) {
@@ -117,9 +399,9 @@ function readProcStartTime(pid) {
   }
 }
 
-function readProcessTable() {
+async function readProcessTableAsync() {
   try {
-    return run('ps', ['-e', '-o', 'pid=,ppid='])
+    return (await runAsync('ps', ['-e', '-o', 'pid=,ppid=']))
       .split('\n')
       .map(line => line.trim().match(/^(\d+)\s+(\d+)$/))
       .filter(Boolean)
@@ -131,15 +413,15 @@ function readProcessTable() {
 
 // Cleanly terminate a session's entire process tree (crucial for proot+grok, because proot
 // ignores SIGHUP/SIGTERM and grok spins at 100% CPU forever if its PTY vanishes while alive).
-function terminateSession(s, { killSession = false } = {}) {
-  const data = info(s);
+async function terminateSession(s, { killSession = false } = {}) {
+  const data = await infoAsync(s, 0);
   const paneDead = data[0] === '1';
   const panePid = Number(data[5]);
   const selfPid = process.pid;
   const targets = [];
 
   if (Number.isInteger(panePid) && panePid > 1 && panePid !== selfPid) {
-    const descendants = collectDescendants(panePid, readProcessTable()).filter(pid => pid > 1 && pid !== selfPid);
+    const descendants = collectDescendants(panePid, await readProcessTableAsync()).filter(pid => pid > 1 && pid !== selfPid);
     for (const pid of descendants) {
       const startTime = readProcStartTime(pid);
       targets.push({ pid, startTime });
@@ -153,9 +435,9 @@ function terminateSession(s, { killSession = false } = {}) {
 
   // 2. Tear down tmux pane/session (on DELETE always kill-session even if pane_dead=1 so dead sessions don't leak).
   if (killSession && s.socket !== 'default') {
-    try { tmux(s, ['kill-session', '-t', '=' + s.tmux]); } catch {}
+    try { await tmuxAsync(s, ['kill-session', '-t', '=' + s.tmux]); } catch {}
   } else if (!paneDead) {
-    try { tmux(s, ['kill-pane', '-t', s.target || (s.tmux + ':0.0')]); } catch {}
+    try { await tmuxAsync(s, ['kill-pane', '-t', s.target || (s.tmux + ':0.0')]); } catch {}
   }
   s.infoCache = null;
 
@@ -173,10 +455,10 @@ function terminateSession(s, { killSession = false } = {}) {
   }
 }
 
-function pruneDeadOrphanSessions() {
+async function pruneDeadOrphanSessionsAsync() {
   try {
     const known = new Set([...sessions.values()].filter(s => s.socket !== 'default').map(s => s.tmux));
-    const rows = run(TMUX_BIN, ['-L', 'agentendeck', 'list-panes', '-a', '-F', '#{session_name}\t#{pane_dead}'], { env: sanitizedEnv() })
+    const rows = (await runAsync(TMUX_BIN, ['-L', TMUX_SOCKET, 'list-panes', '-a', '-F', '#{session_name}\t#{pane_dead}'], { env: sanitizedEnv() }))
       .trim().split('\n').filter(Boolean);
     const seen = new Map();
     for (const row of rows) {
@@ -186,7 +468,7 @@ function pruneDeadOrphanSessions() {
     }
     for (const [name, allDead] of seen) {
       if (allDead) {
-        try { run(TMUX_BIN, ['-L', 'agentendeck', 'kill-session', '-t', '=' + name], { env: sanitizedEnv() }); } catch {}
+        try { await runAsync(TMUX_BIN, ['-L', TMUX_SOCKET, 'kill-session', '-t', '=' + name], { env: sanitizedEnv() }); } catch {}
       }
     }
   } catch {}
@@ -246,18 +528,35 @@ function isSessionBeingViewed(sessionId, now = Date.now()) {
   return false;
 }
 
+function wsSend(ws, msg) {
+  if (!ws || ws.readyState !== 1) return false;
+  const raw = JSON.stringify(msg);
+  try {
+    ws.send(raw);
+    perf.countWsOut(msg.type, Buffer.byteLength(raw), ws._view || 'terminal');
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 function broadcastAll(msg) {
   const raw = JSON.stringify(msg);
+  const bytes = Buffer.byteLength(raw);
   for (const ws of wss.clients) {
     if (ws.readyState === 1 && ws._authed) {
       if (ws.bufferedAmount > 4 * 1024 * 1024) continue;
-      try { ws.send(raw); } catch {}
+      try {
+        ws.send(raw);
+        perf.countWsOut(msg.type, bytes, ws._view || 'terminal');
+      } catch {}
     }
   }
 }
 
 function broadcastEvent(evt, now = Date.now()) {
   const raw = JSON.stringify({ type: 'event', event: evt });
+  const bytes = Buffer.byteLength(raw);
   for (const ws of wss.clients) {
     if (ws.readyState !== 1 || !ws._authed) continue;
     if (!evt.test) {
@@ -265,7 +564,10 @@ function broadcastEvent(evt, now = Date.now()) {
       if (evt.sessionId && ws._viewedSessionId === evt.sessionId) continue;
     }
     if (ws.bufferedAmount > 4 * 1024 * 1024) continue;
-    try { ws.send(raw); } catch {}
+    try {
+      ws.send(raw);
+      perf.countWsOut('event', bytes, ws._view || 'terminal');
+    } catch {}
   }
 }
 
@@ -289,6 +591,84 @@ function computeSessionLive(s, now = Date.now()) {
   return computeSessionState(s, screens.get(s.id), now);
 }
 
+function artifactsSig(list) {
+  return (list || []).map(f => `${f.path}:${f.modified}:${f.size}`).join(',');
+}
+
+async function captureTurnArtifactImages(s) {
+  if (!s) return;
+  s.rt ||= {};
+  if (s.rt.artifactsChecking) {
+    s.rt.artifactsCheckQueued = true;
+    return;
+  }
+  s.rt.artifactsChecking = true;
+  try {
+    const list = await artifacts(s, { force: true });
+    const sig = artifactsSig(list);
+    let changed = s.rt.lastArtifactsSig !== undefined && s.rt.lastArtifactsSig !== sig;
+    s.rt.lastArtifactsSig = sig;
+
+    if (transcriptHub.hasAdapter(s.agent)) {
+      if (!s.rt.turnArtifactBaseline) {
+        const seed = new Map();
+        const cutoff = s.lastRealSubmitAt || 0;
+        for (const f of list) {
+          if (f.mime?.startsWith('image/') && f.modified <= cutoff) {
+            seed.set(f.path, f.modified);
+          }
+        }
+        s.rt.turnArtifactBaseline = seed;
+      }
+      const baseline = s.rt.turnArtifactBaseline;
+      const uploadPrefix = path.join(STATE, 'uploads', s.id) + '/';
+      const candidates = [];
+      for (const f of list) {
+        if (!f.mime?.startsWith('image/') || f.path.startsWith(uploadPrefix) || f.path.includes('/uploads/' + s.id + '/')) continue;
+        const prevMod = baseline.get(f.path);
+        const isNew = prevMod === undefined || f.modified > prevMod;
+        baseline.set(f.path, f.modified);
+        if (isNew) candidates.push(f);
+      }
+      if (candidates.length) {
+        await transcriptHub.attach(s);
+        const newMedia = [];
+        const seenBlobs = new Set();
+        for (const f of candidates) {
+          const ref = await blobStore.putFile(f.path, {
+            itemTimeMs: f.modified,
+            origin: 'turn-artifact',
+            allowFileFn: p => filePath(s, p)
+          });
+          if (!ref || seenBlobs.has(ref.blob) || transcriptHub.turnHasBlob(s.id, ref.blob)) continue;
+          seenBlobs.add(ref.blob);
+          newMedia.push({ ...ref, source: 'turn-artifact', time: f.modified });
+        }
+        if (newMedia.length) {
+          transcriptHub.addSyntheticItem(s.id, {
+            kind: 'media',
+            text: '',
+            media: newMedia,
+            meta: { subtype: 'turn-artifacts' }
+          });
+          changed = true;
+        }
+      }
+    }
+
+    if (changed) {
+      broadcastAll({ type: 'artifacts:changed', id: s.id });
+    }
+  } catch {} finally {
+    const rerun = !!s.rt?.artifactsCheckQueued;
+    if (s.rt) {
+      s.rt.artifactsChecking = false;
+      s.rt.artifactsCheckQueued = false;
+    }
+    if (rerun) captureTurnArtifactImages(s).catch(() => {});
+  }
+}
+
 function evaluateTransitions(now = Date.now()) {
   const summary = [];
   for (const s of sessions.values()) {
@@ -296,8 +676,23 @@ function evaluateTransitions(now = Date.now()) {
     const v = screens.get(s.id);
     const beingViewed = isSessionBeingViewed(s.id, now);
     const prev = statusTrack.get(s.id) || null;
+    const prevState = prev?.state;
     const { live, track, notifyKind } = stepSessionTransition(prev, s, v, { now, beingViewed });
     if (!prev) statusTrack.set(s.id, track);
+    if (prevState === 'working' && live.state === 'idle') {
+      captureTurnArtifactImages(s).catch(() => {});
+    }
+    if (outbox.hasQueued(s.id) && (live.state === 'idle' || live.state === 'ended' || s.state === 'ended')) {
+      s.rt ||= {};
+      const lastDrain = s.rt.lastOutboxDrainAt || 0;
+      if (live.state === 'ended' || s.state === 'ended' || (now - lastDrain >= 1500)) {
+        s.rt.lastOutboxDrainAt = now;
+        outbox.drainOnIdle(s.id, {
+          isEnded: live.state === 'ended' || s.state === 'ended',
+          hasInteraction: !!s.rt.interaction || live.state === 'input'
+        }).catch(() => {});
+      }
+    }
 
     summary.push({
       id: s.id,
@@ -380,14 +775,17 @@ async function sampleScreens() {
         s.state = nextState;
         save();
       }
-      if (s.state !== 'running') { screens.delete(s.id); continue; }
+      if (s.state !== 'running') { clearSessionInteraction(s); clearSessionVoice(s); screens.delete(s.id); continue; }
       let text;
       try { text = await tmuxAsync(s, ['capture-pane', '-p', '-t', s.target || (s.tmux + ':0.0')]); } catch { continue; }
       const normalized = normalizeScreenForChange(text);
       const hash = crypto.createHash('sha1').update(normalized).digest('hex');
       const old = screens.get(s.id);
       const parsed = readScreen(text);
+      syncSessionVoice(s, text);
+      syncSessionInteraction(s, text, parsed);
       const next = recordScreenSample(old, s, { hash, parsed, paneCommand: data[3] || '', now });
+      applyTurnEndSettle(s, next, now);
       screens.set(s.id, next);
     }
     evaluateTransitions(Date.now());
@@ -404,6 +802,10 @@ setInterval(() => {
   const anyHot = active.some(s =>
     s.liveState === 'working' ||
     s.liveState === 'input' ||
+    !!s.rt?.interaction ||
+    !!s.rt?.voice?.active ||
+    outbox.hasQueued(s.id) ||
+    (transcriptHub.hasAdapter(s.agent) && !!transcriptHub.pendingToolItem(s.id)) ||
     (s.lastOutput && now - s.lastOutput < 10000) ||
     (s.lastInputAt && now - s.lastInputAt < 10000)
   );
@@ -488,7 +890,7 @@ async function checkMode(s, ws) {
   if (ws) {
     entry.key = key;
     paneModes.set(s.id, entry);
-    if (ws.readyState === 1) ws.send(JSON.stringify({ type: 'mode', mode, sessionId: s.id }));
+    wsSend(ws, { type: 'mode', mode, sessionId: s.id });
     return;
   }
   if (entry.key !== key) {
@@ -497,8 +899,19 @@ async function checkMode(s, ws) {
     broadcast(s, { type: 'mode', mode });
   }
 }
+function wantsTerminal(ws) {
+  return (ws?._view ?? 'terminal') === 'terminal' || !!ws?._drawer;
+}
+
+function anyClientWantsTerminal(s) {
+  for (const c of s?.clients || []) {
+    if (c.readyState === 1 && wantsTerminal(c)) return true;
+  }
+  return false;
+}
+
 function watchMode(s, data = '') {
-  if (!s.clients?.size) return;
+  if (!anyClientWantsTerminal(s)) return;
   const windowStr = (s.modeTail || '') + data;
   s.modeTail = windowStr.slice(-16);
   const entry = paneModes.get(s.id) || {};
@@ -516,16 +929,46 @@ function watchMode(s, data = '') {
 }
 
 function broadcast(s, msg) {
+  const isTermMsg = msg.type === 'output' || msg.type === 'snapshot' || msg.type === 'mode';
   const raw = JSON.stringify({ ...msg, sessionId: s.id });
+  const bytes = Buffer.byteLength(raw);
   for (const c of s.clients || []) {
-    if (c.readyState === 1) {
-      if (c.bufferedAmount > 4 * 1024 * 1024) { c.close(1013, 'Verbindung zu langsam; neu verbinden.'); continue; }
-      try { c.send(raw); } catch {}
+    if (c.readyState !== 1) continue;
+    if (isTermMsg && (!wantsTerminal(c) || c._awaitingSnapshot)) {
+      c._termDirty = true;
+      continue;
     }
+    if (c.bufferedAmount > 4 * 1024 * 1024) { c.close(1013, 'Verbindung zu langsam; neu verbinden.'); continue; }
+    try {
+      c.send(raw);
+      perf.countWsOut(msg.type, bytes, c._view || 'terminal');
+    } catch {}
   }
 }
 
 async function sendSnapshot(s, ws, { soft = false } = {}) {
+  const nowCheck = Date.now();
+  let eligible = null;
+  if (ws) {
+    if (ws.readyState !== 1 || !s.clients?.has(ws) || !wantsTerminal(ws)) return;
+    if (soft && nowCheck - (ws._lastSoftSnapAt || 0) < SOFT_SNAP_MIN_MS) {
+      perf.countSnapshot({ soft: true, view: ws._view || 'terminal', skipped: 'throttle' });
+      return;
+    }
+  } else {
+    eligible = [...(s.clients || [])].filter(c =>
+      c.readyState === 1 &&
+      wantsTerminal(c) &&
+      (!soft || nowCheck - (c._lastSoftSnapAt || 0) >= SOFT_SNAP_MIN_MS)
+    );
+    if (!eligible.length) {
+      if (soft && anyClientWantsTerminal(s)) {
+        perf.countSnapshot({ soft: true, view: 'terminal', skipped: 'throttle' });
+      }
+      return;
+    }
+  }
+
   let text = '';
   try {
     if (!(await infoAsync(s, 0))[2]) throw new Error('Kein zugehöriges Terminal.');
@@ -545,12 +988,41 @@ async function sendSnapshot(s, ws, { soft = false } = {}) {
     text = capRaw.replace(/\n$/, '').replace(/\n/g, '\r\n');
     text += '\x1b[0m\x1b[' + (Number(y) + 1) + ';' + (Number(x) + 1) + 'H\x1b[?25' + (visible === '0' ? 'l' : 'h');
   } catch { return; }
+
+  const snapHash = crypto.createHash('sha1').update(text).digest('hex');
+  const sentAt = Date.now();
+
   if (ws) {
-    if (ws.readyState === 1 && s.clients?.has(ws)) {
-      try { ws.send(JSON.stringify({ type: 'snapshot', soft, data: text, sessionId: s.id })); } catch {}
+    if (ws.readyState !== 1 || !s.clients?.has(ws) || !wantsTerminal(ws)) return;
+    if (soft && ws._lastSnapHash === snapHash) {
+      perf.countSnapshot({ soft: true, view: ws._view || 'terminal', skipped: 'sameHash' });
+      return;
+    }
+    if (wsSend(ws, { type: 'snapshot', soft, data: text, sessionId: s.id })) {
+      ws._lastSnapHash = snapHash;
+      ws._hasTermSnapshot = true;
+      if (soft) ws._lastSoftSnapAt = sentAt;
+      perf.countSnapshot({ soft, view: ws._view || 'terminal' });
     }
   } else {
-    broadcast(s, { type: 'snapshot', soft, data: text });
+    const raw = JSON.stringify({ type: 'snapshot', soft, data: text, sessionId: s.id });
+    const bytes = Buffer.byteLength(raw);
+    for (const c of eligible) {
+      if (c.readyState !== 1 || !wantsTerminal(c)) continue;
+      if (soft && c._lastSnapHash === snapHash) {
+        perf.countSnapshot({ soft: true, view: c._view || 'terminal', skipped: 'sameHash' });
+        continue;
+      }
+      if (c.bufferedAmount > 4 * 1024 * 1024) continue;
+      try {
+        c.send(raw);
+        perf.countWsOut('snapshot', bytes, c._view || 'terminal');
+        c._lastSnapHash = snapHash;
+        c._hasTermSnapshot = true;
+        if (soft) c._lastSoftSnapAt = sentAt;
+        perf.countSnapshot({ soft, view: c._view || 'terminal' });
+      } catch {}
+    }
   }
 }
 
@@ -562,7 +1034,7 @@ function clearScrollSync(s) {
 }
 
 async function runScrollSync(s) {
-  if (!s || !sessions.has(s.id) || s.state !== 'running' || !s.clients?.size) return;
+  if (!s || !sessions.has(s.id) || s.state !== 'running' || !anyClientWantsTerminal(s)) return;
   if (paneModes.get(s.id)?.alt) return;
   if (s.scrollSyncBusy) { s.scrollDesyncPending = true; return; }
   s.scrollSyncBusy = true;
@@ -586,7 +1058,7 @@ async function runScrollSync(s) {
   } catch {}
   finally {
     s.scrollSyncBusy = false;
-    if (s.scrollDesyncPending || ((s.outputSeq || 0) !== seqBefore && s.clients?.size)) {
+    if (s.scrollDesyncPending || ((s.outputSeq || 0) !== seqBefore && anyClientWantsTerminal(s))) {
       s.scrollDesyncPending = false;
       scheduleScrollSync(s, false);
     }
@@ -594,7 +1066,7 @@ async function runScrollSync(s) {
 }
 
 function scheduleScrollSync(s, force = false) {
-  if (!s || !s.clients?.size || s.state !== 'running') return;
+  if (!s || !anyClientWantsTerminal(s) || s.state !== 'running') return;
   if (paneModes.get(s.id)?.alt) return;
   if (force) s.forceScrollSync = true;
   if (s.scrollSyncTimer) clearTimeout(s.scrollSyncTimer);
@@ -655,6 +1127,7 @@ function closeCmdBridge(s) {
 }
 
 function spawnCmdBridge(s) {
+  perf.countProc('tmux-cmd-bridge');
   const child = spawn(TMUX_BIN, [
     ...tmuxSocketArgs(s, { withConfig: false }),
     '-C', 'attach-session', '-f', 'ignore-size,no-output', '-t', '=' + s.tmux
@@ -714,34 +1187,57 @@ function ensureCmdBridge(s) {
 }
 
 function redrawTerminal(s) {
+  if (!s || s.socket === 'default') return;
+  const doRefresh = pty => {
+    if (!pty || !/^\/dev\/[\w/.-]+$/.test(pty)) return;
+    s.suppressOutputUntil = Date.now() + 1200;
+    if (s.cmdBridge?.send(`refresh-client -t ${pty}`)) return;
+    enqueueTmux(s, ['refresh-client', '-t', pty]);
+  };
   const pty = s.bridge?.pty;
-  if (s.socket === 'default' || !pty || !/^\/dev\/[\w/.-]+$/.test(pty)) return;
-  s.suppressOutputUntil = Date.now() + 1200;
-  if (s.cmdBridge?.send(`refresh-client -t ${pty}`)) return;
-  enqueueTmux(s, ['refresh-client', '-t', pty]);
+  if (pty) {
+    doRefresh(pty);
+  } else if (s.bridge?.ready) {
+    const br = s.bridge;
+    br.ready.then(() => {
+      if (s.bridge === br && br.pty) doRefresh(br.pty);
+    }).catch(() => {});
+  }
 }
 
 function spawnPtyBridge(s) {
+  perf.countProc('pty-bridge.py');
   const cwd = fs.existsSync(s.cwd) ? s.cwd : HOME;
   const child = spawn('python3', [
     PTY_BRIDGE,
     String(s.cols || 100),
     String(s.rows || 30),
     cwd,
-    TMUX_BIN, '-L', 'agentendeck', 'attach-session', '-t', '=' + s.tmux
+    TMUX_BIN, '-L', TMUX_SOCKET, 'attach-session', '-t', '=' + s.tmux
   ], {
     stdio: ['pipe', 'pipe', 'pipe'],
     env: sanitizedEnv()
   });
 
+  let resolveReady;
+  const ready = new Promise(resolve => { resolveReady = resolve; });
+  const readyTimer = setTimeout(() => resolveReady(), 400);
+  readyTimer.unref?.();
+  const markReady = () => {
+    clearTimeout(readyTimer);
+    resolveReady();
+  };
+
   const bridge = {
     pty: '',
+    ready,
     resize(cols, rows) {
       if (!child.killed && child.stdin?.writable) {
         try { child.stdin.write(JSON.stringify({ resize: [cols, rows] }) + '\n'); } catch {}
       }
     },
     kill() {
+      markReady();
       try { child.kill('SIGTERM'); } catch {}
     }
   };
@@ -757,6 +1253,7 @@ function spawnPtyBridge(s) {
         const meta = JSON.parse(first);
         if (meta.tty) bridge.pty = meta.tty;
       } catch {}
+      markReady();
     }
   });
 
@@ -776,12 +1273,13 @@ function spawnPtyBridge(s) {
   });
 
   child.on('error', () => { s.bridge = null; });
-  child.on('exit', () => {
+  child.on('exit', async () => {
     if (s.bridge === bridge) s.bridge = null;
     if (!sessions.has(s.id)) return;
     if (bridge.idleClosed) return;
     closeCmdBridge(s);
-    s.state = exists(s) && info(s)[0] !== '1' ? 'running' : 'ended';
+    const alive = (await existsAsync(s)) && (await infoAsync(s, 0))[0] !== '1';
+    s.state = alive ? 'running' : 'ended';
     save();
     broadcast(s, { type: 'session', session: publicSession(s) });
   });
@@ -797,68 +1295,80 @@ function cancelBridgeIdle(s) {
 }
 
 function scheduleBridgeIdle(s) {
-  if (!s || s.clients?.size) return;
+  if (!s || anyClientWantsTerminal(s)) return;
   clearScrollSync(s);
   cancelBridgeIdle(s);
   s.bridgeIdleTimer = setTimeout(() => {
     s.bridgeIdleTimer = null;
-    if (s.clients?.size) return;
+    if (anyClientWantsTerminal(s)) return;
     if (s.bridge) {
       s.bridge.idleClosed = true;
       try { s.bridge.kill(); } catch {}
       s.bridge = null;
+      for (const c of s.clients || []) c._termDirty = true;
     }
-    closeCmdBridge(s);
+    if (!s.clients?.size) closeCmdBridge(s);
   }, 30000);
   s.bridgeIdleTimer.unref?.();
 }
 
-function connect(s) {
+async function connect(s) {
   cancelBridgeIdle(s);
-  if (!s.bridge && !exists(s)) return;
-  if (!s.cmdBridge && s.state !== 'ended') s.cmdBridge = spawnCmdBridge(s);
-  if (s.bridge) return;
-  s.suppressOutputUntil = Date.now() + 1200;
-  if (s.socket === 'default') {
-    const child = spawn(TMUX_BIN, ['-C', 'attach-session', '-f', 'ignore-size,read-only', '-t', '=' + s.tmux], {
-      stdio: ['pipe', 'pipe', 'pipe'],
-      env: sanitizedEnv()
-    });
-    s.bridge = child;
-    let pending = Buffer.alloc(0);
-    const decoder = new StringDecoder('utf8');
-    child.stdout.on('data', chunk => {
-      pending = Buffer.concat([pending, chunk]);
-      let at;
-      while ((at = pending.indexOf(10)) >= 0) {
-        const line = pending.subarray(0, at);
-        pending = pending.subarray(at + 1);
-        const header = line.subarray(0, 80).toString('ascii').match(/^%output (%\d+) /);
-        if (header && header[1] === s.target) {
-          const data = decoder.write(decodeControlOutput(line.subarray(header[0].length)));
-          s.outputSeq = (s.outputSeq || 0) + 1;
-          const visible = hasVisibleOutput(data);
-          const now = Date.now();
-          if (visible && now >= (s.suppressOutputUntil || 0)) s.lastOutput = now;
-          broadcast(s, { type: 'output', data });
-          watchMode(s, data);
-          if (visible && hasScrollDesync(data, s.rows)) {
-            scheduleScrollSync(s, /\x1b\[[23]J/.test(data));
-          }
-        }
-      }
-    });
-    child.on('error', () => { s.bridge = null; });
-    child.on('exit', () => {
-      if (s.bridge === child) s.bridge = null;
-      if (!child.idleClosed) {
-        closeCmdBridge(s);
-        broadcast(s, { type: 'session', session: publicSession(s) });
-      }
-    });
+  if (s.bridge) {
+    if (!s.cmdBridge && s.state !== 'ended') s.cmdBridge = spawnCmdBridge(s);
     return;
   }
-  s.bridge = spawnPtyBridge(s);
+  s.rt ||= {};
+  if (s.rt.connecting) return s.rt.connecting;
+  s.rt.connecting = (async () => {
+    if (!(await existsAsync(s))) return;
+    if (!s.cmdBridge && s.state !== 'ended') s.cmdBridge = spawnCmdBridge(s);
+    if (s.bridge) return;
+    s.suppressOutputUntil = Date.now() + 1200;
+    if (s.socket === 'default') {
+      const child = spawn(TMUX_BIN, ['-C', 'attach-session', '-f', 'ignore-size,read-only', '-t', '=' + s.tmux], {
+        stdio: ['pipe', 'pipe', 'pipe'],
+        env: sanitizedEnv()
+      });
+      s.bridge = child;
+      let pending = Buffer.alloc(0);
+      const decoder = new StringDecoder('utf8');
+      child.stdout.on('data', chunk => {
+        pending = Buffer.concat([pending, chunk]);
+        let at;
+        while ((at = pending.indexOf(10)) >= 0) {
+          const line = pending.subarray(0, at);
+          pending = pending.subarray(at + 1);
+          const header = line.subarray(0, 80).toString('ascii').match(/^%output (%\d+) /);
+          if (header && header[1] === s.target) {
+            const data = decoder.write(decodeControlOutput(line.subarray(header[0].length)));
+            s.outputSeq = (s.outputSeq || 0) + 1;
+            const visible = hasVisibleOutput(data);
+            const now = Date.now();
+            if (visible && now >= (s.suppressOutputUntil || 0)) s.lastOutput = now;
+            broadcast(s, { type: 'output', data });
+            watchMode(s, data);
+            if (visible && hasScrollDesync(data, s.rows)) {
+              scheduleScrollSync(s, /\x1b\[[23]J/.test(data));
+            }
+          }
+        }
+      });
+      child.on('error', () => { s.bridge = null; });
+      child.on('exit', () => {
+        if (s.bridge === child) s.bridge = null;
+        if (!child.idleClosed) {
+          closeCmdBridge(s);
+          broadcast(s, { type: 'session', session: publicSession(s) });
+        }
+      });
+      return;
+    }
+    s.bridge = spawnPtyBridge(s);
+  })().finally(() => {
+    if (s.rt) s.rt.connecting = null;
+  });
+  return s.rt.connecting;
 }
 
 function session(id) {
@@ -868,12 +1378,15 @@ function session(id) {
 }
 
 function history(req) {
+  const t0 = performance.now();
+  perf.countProc('history.py');
   return new Promise((resolve, reject) => {
     const child = execFile('python3', [path.join(ROOT, 'server', 'history.py')], {
       timeout: 15000,
       maxBuffer: 32 * 1024 * 1024,
       env: sanitizedEnv()
     }, (err, stdout) => {
+      perf.recordTiming('history', performance.now() - t0);
       if (err) return reject(err);
       try { resolve(JSON.parse(stdout)); } catch (e) { reject(e); }
     });
@@ -883,6 +1396,7 @@ function history(req) {
 
 const indexCache = new Map();
 async function index(agent) {
+  if (agent === 'shell' || agent === 'hermes') return [];
   const hit = indexCache.get(agent);
   if (hit && Date.now() - hit.at < 8000) return hit.value;
   const value = await history({ action: 'index', agent });
@@ -891,20 +1405,32 @@ async function index(agent) {
 }
 
 const USAGE_FILE = path.join(STATE, 'usage-cache.json');
-const USAGE_TTL_MS = 5 * 60 * 1000;
+const USAGE_TTL_MS = 20 * 60 * 1000;
+const USAGE_NEG_TTL_MS = 6 * 60 * 60 * 1000;
+const USAGE_AGENTS = ['antigravity', 'claude', 'codex', 'grok'];
 let usageCache = { updatedAt: 0, agents: {} };
 try {
   const saved = JSON.parse(fs.readFileSync(USAGE_FILE, 'utf8'));
   if (saved && typeof saved === 'object' && saved.agents) usageCache = saved;
 } catch {}
 let usagePending = null;
+let usageDeferTimer = null;
+let usageDeferCount = 0;
 
-function runUsageProbe() {
+function anySessionWorking() {
+  for (const s of sessions.values()) {
+    if (!s.archived && s.state === 'running' && s.liveState === 'working') return true;
+  }
+  return false;
+}
+
+function runUsageProbe(skipAgents = []) {
+  perf.countProc('usage.py');
   return new Promise((resolve, reject) => {
     execFile('python3', [path.join(ROOT, 'server', 'usage.py')], {
-      timeout: 32000,
+      timeout: 120000,
       maxBuffer: 2 * 1024 * 1024,
-      env: { ...sanitizedEnv(), DECK_STATE: STATE }
+      env: { ...sanitizedEnv(), DECK_STATE: STATE, DECK_USAGE_SKIP: skipAgents.join(',') }
     }, (err, stdout) => {
       if (err) return reject(err);
       try { resolve(JSON.parse(stdout)); } catch (e) { reject(e); }
@@ -913,20 +1439,58 @@ function runUsageProbe() {
 }
 
 function refreshUsage({ force = false } = {}) {
-  const fresh = usageCache.updatedAt && (Date.now() - usageCache.updatedAt < USAGE_TTL_MS);
-  if (!force && fresh && Object.keys(usageCache.agents || {}).length >= 4) {
-    return Promise.resolve(usageCache);
+  if (NO_USAGE) return Promise.resolve(usageCache);
+  const now = Date.now();
+  const skipAgents = [];
+  if (!force) {
+    for (const k of USAGE_AGENTS) {
+      const entry = usageCache.agents?.[k];
+      if (entry?.ok) {
+        if (now - (entry.updatedAt || usageCache.updatedAt || 0) < USAGE_TTL_MS) skipAgents.push(k);
+      } else if (entry && !entry.ok && entry.failedAt) {
+        if (now - entry.failedAt < USAGE_NEG_TTL_MS) skipAgents.push(k);
+      }
+    }
+    if (skipAgents.length === USAGE_AGENTS.length) {
+      return Promise.resolve(usageCache);
+    }
   }
   if (usagePending) return usagePending;
-  usagePending = runUsageProbe().then(res => {
+  if (!force && (!isAppInForeground(now) || anySessionWorking())) {
+    if (!usageDeferTimer && usageDeferCount < 1) {
+      usageDeferCount += 1;
+      usageDeferTimer = setTimeout(() => {
+        usageDeferTimer = null;
+        refreshUsage({ force: false }).catch(() => {});
+      }, 2 * 60 * 1000);
+      usageDeferTimer.unref?.();
+    }
+    return Promise.resolve(usageCache);
+  }
+  usageDeferCount = 0;
+  if (usageDeferTimer) {
+    clearTimeout(usageDeferTimer);
+    usageDeferTimer = null;
+  }
+  usagePending = runUsageProbe(skipAgents).then(res => {
     if (res && typeof res === 'object' && res.agents) {
       const merged = { ...(usageCache.agents || {}) };
+      const resNow = res.updatedAt || Date.now();
       for (const k of Object.keys(AGENTS)) {
+        if (!Object.hasOwn(res.agents, k)) continue;
         const next = res.agents[k];
-        if (next && next.ok) merged[k] = { ...next, updatedAt: res.updatedAt || Date.now() };
-        else if (!merged[k]) merged[k] = next || { weekly: null, fiveHour: null, ok: false };
+        if (next && next.ok) {
+          const clean = { ...next, updatedAt: resNow };
+          delete clean.failedAt;
+          merged[k] = clean;
+        } else if (next) {
+          const prev = merged[k];
+          if (!prev?.ok || next.reason === 'not_installed' || next.reason === 'unauthenticated') {
+            merged[k] = { weekly: null, fiveHour: null, ...next, ok: false, failedAt: resNow };
+          }
+        }
       }
-      usageCache = { updatedAt: res.updatedAt || Date.now(), agents: merged };
+      usageCache = { updatedAt: resNow, agents: merged };
       try {
         fs.writeFileSync(USAGE_FILE + '.tmp', JSON.stringify(usageCache, null, 2), { mode: 0o600 });
         fs.renameSync(USAGE_FILE + '.tmp', USAGE_FILE);
@@ -938,48 +1502,79 @@ function refreshUsage({ force = false } = {}) {
 }
 
 async function transcript(s) {
-  if (s.nativeCache && Date.now() - s.nativeCache.at < 4000) return s.nativeCache.data;
-  if (!s.nativeId) {
-    const candidates = await index(s.agent);
-    const found = Array.isArray(candidates)
-      ? candidates.filter(x =>
-          x.cwd === s.cwd &&
-          x.updated >= s.created - 2000 &&
-          !(s.baselineIds || []).includes(x.id) &&
-          !([...sessions.values()].some(other => other.id !== s.id && other.nativeId === x.id))
-        )
-      : [];
-    if (found.length === 1) {
-      s.nativeId = found[0].id;
-      save();
-    } else if (found.length > 1) {
-      let first = '';
-      try {
-        first = fs.readFileSync(path.join(STATE, s.id + '.jsonl'), 'utf8')
-          .trim().split('\n').map(JSON.parse).find(x => x.type === 'prompt')?.text || '';
-      } catch {}
-      if (first) {
-        const matches = [];
-        for (const candidate of found.slice(0, 12)) {
-          const h = await history({ action: 'messages', agent: s.agent, id: candidate.id });
-          if (h.messages?.some(m => m.role === 'user' && m.text.includes(first))) matches.push(candidate);
+  const t0 = performance.now();
+  try {
+    if (transcriptHub.hasAdapter(s.agent)) {
+      if (!s.nativeId) {
+        const candidates = (await transcriptHub.listCandidates(s.agent, s.cwd, s.created, process.env))
+          .filter(x =>
+            !(s.baselineIds || []).includes(x.id) &&
+            !([...sessions.values()].some(other => other.id !== s.id && other.nativeId === x.id))
+          );
+        if (candidates.length === 1) {
+          s.nativeId = candidates[0].id;
+          save();
+        } else if (candidates.length > 1) {
+          let first = '';
+          try {
+            first = fs.readFileSync(path.join(STATE, s.id + '.jsonl'), 'utf8')
+              .trim().split('\n').map(JSON.parse).find(x => x.type === 'prompt')?.text || '';
+          } catch {}
+          if (first) {
+            const norm = v => String(v || '').replace(/\s+/g, ' ').trim().slice(0, 200);
+            const needle = norm(first);
+            const matches = candidates.filter(c => norm(c.firstPrompt).includes(needle) || needle.includes(norm(c.firstPrompt)));
+            if (matches.length === 1) { s.nativeId = matches[0].id; save(); }
+          }
         }
-        if (matches.length === 1) { s.nativeId = matches[0].id; save(); }
+      }
+      return await transcriptHub.toLegacyTranscript(s);
+    }
+    if (s.nativeCache && Date.now() - s.nativeCache.at < 4000) return s.nativeCache.data;
+    if (!s.nativeId) {
+      const candidates = await index(s.agent);
+      const found = Array.isArray(candidates)
+        ? candidates.filter(x =>
+            x.cwd === s.cwd &&
+            x.updated >= s.created - 2000 &&
+            !(s.baselineIds || []).includes(x.id) &&
+            !([...sessions.values()].some(other => other.id !== s.id && other.nativeId === x.id))
+          )
+        : [];
+      if (found.length === 1) {
+        s.nativeId = found[0].id;
+        save();
+      } else if (found.length > 1) {
+        let first = '';
+        try {
+          first = fs.readFileSync(path.join(STATE, s.id + '.jsonl'), 'utf8')
+            .trim().split('\n').map(JSON.parse).find(x => x.type === 'prompt')?.text || '';
+        } catch {}
+        if (first) {
+          const matches = [];
+          for (const candidate of found.slice(0, 12)) {
+            const h = await history({ action: 'messages', agent: s.agent, id: candidate.id });
+            if (h.messages?.some(m => m.role === 'user' && m.text.includes(first))) matches.push(candidate);
+          }
+          if (matches.length === 1) { s.nativeId = matches[0].id; save(); }
+        }
       }
     }
+    const data = s.nativeId ? await history({ action: 'messages', agent: s.agent, id: s.nativeId }) : { messages: [], usage: {} };
+    if (!data.messages?.length) {
+      try {
+        data.messages = fs.readFileSync(path.join(STATE, s.id + '.jsonl'), 'utf8')
+          .trim().split('\n').filter(Boolean).map(JSON.parse)
+          .filter(x => x.type === 'prompt')
+          .map((x, i) => ({ id: String(i), role: 'user', text: x.text, time: x.time }));
+      } catch { data.messages = []; }
+      data.pending = true;
+    }
+    s.nativeCache = { at: Date.now(), data };
+    return data;
+  } finally {
+    perf.recordTiming('transcript', performance.now() - t0);
   }
-  const data = s.nativeId ? await history({ action: 'messages', agent: s.agent, id: s.nativeId }) : { messages: [], usage: {} };
-  if (!data.messages?.length) {
-    try {
-      data.messages = fs.readFileSync(path.join(STATE, s.id + '.jsonl'), 'utf8')
-        .trim().split('\n').filter(Boolean).map(JSON.parse)
-        .filter(x => x.type === 'prompt')
-        .map((x, i) => ({ id: String(i), role: 'user', text: x.text, time: x.time }));
-    } catch { data.messages = []; }
-    data.pending = true;
-  }
-  s.nativeCache = { at: Date.now(), data };
-  return data;
 }
 
 async function create(body) {
@@ -994,7 +1589,12 @@ async function create(body) {
   const nativeId = body.nativeId;
   if (nativeId && !/^[a-zA-Z0-9_-]{6,150}$/.test(nativeId)) throw new ApiError(400, 'Ungültige Verlaufs-ID.');
   if (nativeId) {
-    const found = (await index(agent)).find(x => x.id === nativeId);
+    let found = transcriptHub.hasAdapter(agent)
+      ? await transcriptHub.canLocate(agent, nativeId, process.env)
+      : false;
+    if (!found) {
+      found = !!(await index(agent)).find(x => x.id === nativeId);
+    }
     if (!found) throw new ApiError(404, 'Verlauf nicht gefunden.');
   }
   const s = {
@@ -1012,17 +1612,22 @@ async function create(body) {
     cols: 100,
     rows: 30,
     mode: body.mode || 'local',
-    nativeId: nativeId || (agent === 'claude' || agent === 'grok' ? id : null),
-    clients: new Set()
+    nativeId: nativeId || (agent === 'claude' || agent === 'grok' || agent === 'fake' ? id : null),
+    clients: new Set(),
+    rt: { lastArtifactsSig: '', turnArtifactBaseline: new Map() }
   };
-  if (!s.nativeId) s.baselineIds = (await index(agent)).map(x => x.id);
+  if (!s.nativeId) {
+    s.baselineIds = transcriptHub.hasAdapter(agent)
+      ? (await transcriptHub.listCandidates(agent, cwd, 0, process.env)).map(x => x.id)
+      : (await index(agent)).map(x => x.id);
+  }
 
   let worktree = null;
   if (body.worktree) {
-    const top = run('git', ['-C', cwd, 'rev-parse', '--show-toplevel']).trim();
+    const top = (await runAsync('git', ['-C', cwd, 'rev-parse', '--show-toplevel'])).trim();
     const dest = path.join(STATE, 'worktrees', id.slice(0, 12));
     fs.mkdirSync(path.dirname(dest), { recursive: true, mode: 0o700 });
-    run('git', ['-C', top, 'worktree', 'add', '-b', 'deck/' + id.slice(0, 12), dest]);
+    await runAsync('git', ['-C', top, 'worktree', 'add', '-b', 'deck/' + id.slice(0, 12), dest]);
     s.cwd = dest;
     s.worktree = { source: top, branch: 'deck/' + id.slice(0, 12) };
     worktree = dest;
@@ -1056,31 +1661,33 @@ async function create(body) {
     'COLORTERM=truecolor',
     'LANG=en_US.UTF-8',
     ...(process.env.TMPDIR ? [`TMPDIR=${process.env.TMPDIR}`] : []),
+    ...(process.env.DECK_CLAUDE_HOME ? [`DECK_CLAUDE_HOME=${process.env.DECK_CLAUDE_HOME}`] : []),
+    ...(process.env.DECK_TEST_AGENTS ? [`DECK_TEST_AGENTS=${process.env.DECK_TEST_AGENTS}`] : []),
     ...(safeLdPreload() ? [`LD_PRELOAD=${safeLdPreload()}`] : []),
     ...(agent === 'claude' ? ['IS_SANDBOX=1'] : []),
     ...launchCmd
   ];
   const argv = ['new-session', '-d', '-s', s.tmux, '-c', s.cwd, '-x', '100', '-y', '30', ...envArgs];
   try {
-    tmux(s, argv);
+    await tmuxAsync(s, argv);
   } catch (e) {
     if (envSecretFile) { try { fs.unlinkSync(envSecretFile); } catch {} }
     if (worktree) s.worktreeError = 'Worktree bleibt zur Kontrolle bestehen.';
     throw new ApiError(500, 'Agent konnte nicht gestartet werden: ' + String(e.stderr || e.message).slice(0, 700));
   }
-  tmux(s, ['set-window-option', '-t', '=' + s.tmux, 'remain-on-exit', 'on']);
+  await tmuxAsync(s, ['set-window-option', '-t', '=' + s.tmux, 'remain-on-exit', 'on']);
   const logfile = path.join(STATE, id + '.terminal');
   fs.writeFileSync(logfile, '', { mode: 0o600 });
   try {
-    tmux(s, ['pipe-pane', '-o', '-t', s.tmux + ':0.0', `exec cat >> '${logfile.replaceAll("'", "'\\''")}'`]);
+    await tmuxAsync(s, ['pipe-pane', '-o', '-t', s.tmux + ':0.0', `exec cat >> '${logfile.replaceAll("'", "'\\''")}'`]);
   } catch {
-    try { tmux(s, ['kill-session', '-t', '=' + s.tmux]); } catch {}
+    try { await tmuxAsync(s, ['kill-session', '-t', '=' + s.tmux]); } catch {}
     throw new ApiError(500, 'Terminalprotokoll konnte nicht angelegt werden.');
   }
   sessions.set(id, s);
   append(s, { type: 'created', agent, cwd: s.cwd });
   save();
-  connect(s);
+  await connect(s);
   scheduleBridgeIdle(s);
   return publicSession(s);
 }
@@ -1102,9 +1709,17 @@ function input(s, data) {
     throw new ApiError(409, 'Diese Sitzung ist beendet. Im Verlauf fortsetzen.');
   }
   refreshPaneStateIfStale(s, 4000);
+  const prevBuf = typeof s.inputBuf === 'string' ? s.inputBuf : '';
   const clean = stripTermReplies(data);
   if (!clean) return;
   trackTerminalInput(s, clean, Date.now());
+  if (clean.includes('\r') || clean.includes('\n')) {
+    const submitted = (prevBuf + clean.replace(/[\r\n][\s\S]*/, '')).trim().slice(0, 200);
+    s.rt ||= {};
+    if (submitted) s.rt.lastPrompt = submitted;
+    transcriptHub.notePromptSent(s.id, submitted);
+    scheduleFastSample(250);
+  }
   const buf = Buffer.from(clean, 'utf8');
   const chunks = formatHexChunks(buf, 256);
   const safeTarget = safeTmuxTarget(s);
@@ -1163,10 +1778,31 @@ function key(s, name) {
   if (!Object.hasOwn(allowed, name)) throw new ApiError(400, 'Unbekannte Taste.');
   refreshPaneStateIfStale(s, 4000);
   if (name === 'enter') {
-    recordSubmit(s, s.inputBuf || '', Date.now());
+    const submitted = String(s.inputBuf || '').trim();
+    recordSubmit(s, submitted, Date.now());
+    s.rt ||= {};
+    if (submitted) s.rt.lastPrompt = submitted;
+    transcriptHub.notePromptSent(s.id, submitted);
+    scheduleFastSample(250);
     s.inputBuf = '';
+  } else if (name === 'f5' || name === 'f6' || name === 'f7') {
+    s.lastInputAt = Date.now();
+    for (const d of [250, 700, 1500, 3000]) {
+      const t = setTimeout(() => sampleScreens().catch(() => {}), d);
+      t.unref?.();
+    }
+    if (name === 'f7' && transcriptHub.hasAdapter(s.agent)) {
+      for (const d of [500, 1600]) {
+        const t = setTimeout(() => transcriptHub.refresh(s).catch(() => {}), d);
+        t.unref?.();
+      }
+    }
   } else if (name === 'escape' || name === 'ctrl-c' || name === 'rewind') {
     s.inputBuf = '';
+    if (outbox.hasQueued(s.id) || s.rt?.voice?.active) {
+      const t = setTimeout(() => sampleScreens().catch(() => {}), 320);
+      t.unref?.();
+    }
   } else if (name === 'backspace') {
     s.inputBuf = typeof s.inputBuf === 'string' ? s.inputBuf.slice(0, -1) : '';
   }
@@ -1180,11 +1816,11 @@ function key(s, name) {
 async function importLive() {
   let rows;
   try {
-    rows = run(TMUX_BIN, ['list-panes', '-a', '-F', '#{session_name}\t#{pane_id}\t#{pane_current_path}\t#{pane_current_command}\t#{pane_pid}\t#{session_created}']).trim().split('\n').filter(Boolean);
+    rows = (await runAsync(TMUX_BIN, ['list-panes', '-a', '-F', '#{session_name}\t#{pane_id}\t#{pane_current_path}\t#{pane_current_command}\t#{pane_pid}\t#{session_created}'])).trim().split('\n').filter(Boolean);
   } catch { return []; }
   const found = [];
   let tree = '';
-  try { tree = run('ps', ['-e', '-o', 'pid=,ppid=,comm=,args=']); } catch {}
+  try { tree = await runAsync('ps', ['-e', '-o', 'pid=,ppid=,comm=,args=']); } catch {}
   const lines = tree.split('\n').map(x => x.trim().match(/^(\d+)\s+(\d+)\s+(\S+)\s+(.*)$/)).filter(Boolean);
 
   for (const line of rows) {
@@ -1244,7 +1880,8 @@ async function importLive() {
         created: Number(started) * 1000 || Date.now(),
         updated: Date.now(),
         imported: true,
-        clients: new Set()
+        clients: new Set(),
+        rt: { lastArtifactsSig: '', turnArtifactBaseline: new Map() }
       };
       sessions.set(s.id, s);
       append(s, { type: 'imported' });
@@ -1298,8 +1935,70 @@ async function multipart(req, s) {
     await Promise.all(files.map(f => fsp.unlink(f.path).catch(() => {})));
     throw failure;
   }
+  await Promise.all(files.map(async f => {
+    try {
+      const st = await fsp.stat(f.path);
+      f.size = st.size;
+      if (f.mime && f.mime.startsWith('image/')) {
+        const ref = await blobStore.putFile(f.path, {
+          itemTimeMs: st.mtimeMs || Date.now(),
+          origin: 'upload',
+          allowFileFn: p => filePath(s, p)
+        });
+        if (ref) {
+          f.blob = ref.blob;
+          if (ref.w) f.w = ref.w;
+          if (ref.h) f.h = ref.h;
+        }
+      }
+    } catch {}
+  }));
   append(s, { type: 'upload', files });
+  s.rt ||= {};
+  s.rt.artifactsCache = null;
+  broadcastAll({ type: 'artifacts:changed', id: s.id });
   return files;
+}
+
+async function listSessionFiles(s) {
+  s.rt ||= {};
+  const now = Date.now();
+  if (s.rt.findFilesCache && (now - s.rt.findFilesCache.at < 30000)) {
+    return s.rt.findFilesCache.files;
+  }
+  if (!s.cwd || !fs.existsSync(s.cwd)) return [];
+  const raw = await new Promise(resolve => {
+    if (perf.enabled) perf.countProc('rg');
+    execFile(RG_BIN, ['--files', '--hidden', '--glob', '!.git'], {
+      cwd: s.cwd,
+      timeout: 3000,
+      maxBuffer: 8 * 1024 * 1024
+    }, (err, stdout) => {
+      resolve(String(stdout || ''));
+    });
+  });
+  const lines = raw.split('\n').filter(Boolean).slice(0, 20000);
+  s.rt.findFilesCache = { at: now, files: lines };
+  return lines;
+}
+
+async function refreshLiveBeforePrompt(s) {
+  const cached = screens.get(s.id);
+  const now = Date.now();
+  if (s.state !== 'ended' && s.agent !== 'shell' && (!cached || now - (cached.sampled || 0) > 250)) {
+    try {
+      const text = await tmuxAsync(s, ['capture-pane', '-p', '-t', s.target || (s.tmux + ':0.0')]);
+      const normalized = normalizeScreenForChange(text);
+      const hash = crypto.createHash('sha1').update(normalized).digest('hex');
+      const parsed = readScreen(text);
+      syncSessionVoice(s, text);
+      syncSessionInteraction(s, text, parsed);
+      const next = recordScreenSample(cached, s, { hash, parsed, paneCommand: cached?.paneCommand || '', now });
+      applyTurnEndSettle(s, next, now);
+      screens.set(s.id, next);
+    } catch {}
+  }
+  return computeSessionLive(s, Date.now());
 }
 
 function sessionBrainDir(s) {
@@ -1331,7 +2030,12 @@ function filePath(s, inputPath, missing = false) {
   }
 }
 
-async function artifacts(s) {
+async function artifacts(s, { force = false } = {}) {
+  s.rt ||= {};
+  const cached = s.rt.artifactsCache;
+  if (!force && cached && (Date.now() - cached.at) < 10000) {
+    return cached.list;
+  }
   const found = [];
   const stack = [s.cwd, path.join(STATE, 'uploads', s.id)];
   const brainDir = sessionBrainDir(s);
@@ -1361,7 +2065,11 @@ async function artifacts(s) {
       } catch {}
     }
   }
-  return found.sort((a, b) => b.modified - a.modified).slice(0, 100);
+  const list = found.sort((a, b) => b.modified - a.modified).slice(0, 100);
+  const sig = artifactsSig(list);
+  s.rt.artifactsCache = { at: Date.now(), list, sig };
+  if (s.rt.lastArtifactsSig === undefined) s.rt.lastArtifactsSig = sig;
+  return list;
 }
 
 async function transcribe(wav, langOverride = null) {
@@ -1414,6 +2122,7 @@ async function route(req, res) {
   let p = url.pathname;
   if (p.startsWith(PREFIX_PATH + '/')) p = p.slice(PREFIX_PATH.length);
   else if (p === PREFIX_PATH) p = '/';
+  perf.countHttp(req.method, normalizeRoute(p));
   res.setHeader('X-Content-Type-Options', 'nosniff');
   res.setHeader('Referrer-Policy', 'no-referrer');
   res.setHeader('Cache-Control', 'no-store');
@@ -1454,11 +2163,18 @@ async function route(req, res) {
     return;
   }
   if (!p.startsWith('/api/')) {
-    const assets = path.join(ROOT, 'app', 'src', 'main', 'assets');
+    const assets = ASSETS_DIR;
     const file = path.resolve(assets, '.' + (p === '/' ? '/index.html' : p));
     if (!file.startsWith(assets + '/')) throw new ApiError(403, 'Pfad abgelehnt.');
     if (!fs.existsSync(file) || !fs.statSync(file).isFile()) throw new ApiError(404, 'Nicht gefunden.');
     res.setHeader('Content-Type', mime(file));
+    if (file === path.join(assets, 'index.html')) {
+      let html = await fsp.readFile(file, 'utf8');
+      html = html.replace(/\?v=[A-Za-z0-9._-]+/g, '?v=' + ASSET_VERSION);
+      html = html.replace('</head>', `  <meta name="deck-asset" content="${ASSET_VERSION}">\n</head>`);
+      res.setHeader('Cache-Control', 'no-cache, no-store');
+      return res.end(html);
+    }
     res.setHeader('Cache-Control', 'no-cache');
     return fs.createReadStream(file).pipe(res);
   }
@@ -1482,6 +2198,12 @@ async function route(req, res) {
     return json(res, 200, result);
   }
 
+  if (p === '/api/debug/perf' && req.method === 'GET') {
+    if (!perf.enabled) throw new ApiError(404, 'Perf deaktiviert.');
+    const snap = perf.snapshot();
+    if (url.searchParams.get('reset') === '1') perf.reset();
+    return json(res, 200, snap);
+  }
   if (p === '/api/config') {
     const pub = settingsStore.getPublicSettings();
     return json(res, 200, {
@@ -1494,6 +2216,20 @@ async function route(req, res) {
       limits: { sessions: 24, fileMB: 128 },
       version: VERSION
     });
+  }
+  if (p === '/api/browser/status' && req.method === 'GET') {
+    return json(res, 200, await nativeBrowser.getStatus());
+  }
+  if (p === '/api/browser/native-event' && req.method === 'POST') {
+    const b = await body(req, 64 * 1024);
+    nativeBrowser.setNativeStatus(b);
+    return json(res, 200, { ok: true });
+  }
+  if (p === '/api/browser/stop' && req.method === 'POST') {
+    return json(res, 200, await nativeBrowser.forward('POST', '/stop', {}));
+  }
+  if (p === '/api/browser/resume' && req.method === 'POST') {
+    return json(res, 200, await nativeBrowser.forward('POST', '/resume', {}));
   }
   if (p === '/api/settings' && req.method === 'GET') {
     return json(res, 200, settingsStore.getPublicSettings());
@@ -1543,6 +2279,7 @@ async function route(req, res) {
     return json(res, 200, { ok: true, event: evt });
   }
   if (p === '/api/usage' && req.method === 'GET') {
+    if (NO_USAGE) return json(res, 200, { ...usageCache, refreshing: false });
     const force = url.searchParams.get('refresh') === '1';
     if (force) {
       const data = await refreshUsage({ force: true });
@@ -1604,7 +2341,10 @@ async function route(req, res) {
 
   if (!action && req.method === 'PATCH') {
     const b = await body(req);
-    if (typeof b.title === 'string') s.title = b.title.slice(0, 120);
+    if (typeof b.title === 'string') {
+      s.title = b.title.slice(0, 120);
+      s.titleCustom = true;
+    }
     if (typeof b.archived === 'boolean') s.archived = b.archived;
     if (typeof b.pinned === 'boolean') s.pinned = b.pinned;
     s.updated = Date.now();
@@ -1617,7 +2357,11 @@ async function route(req, res) {
     clearScrollSync(s);
     cancelBridgeIdle(s);
     closeCmdBridge(s);
-    terminateSession(s, { killSession: true });
+    outbox.clearSession(s.id);
+    transcriptHub.detach(s.id, { deleteCache: true });
+    clearSessionInteraction(s);
+    clearSessionVoice(s);
+    await terminateSession(s, { killSession: true });
     sessions.delete(s.id);
     paneModes.delete(s.id);
     screens.delete(s.id);
@@ -1628,7 +2372,7 @@ async function route(req, res) {
     broadcast(s, { type: 'deleted' });
     s.clients.clear();
     try { s.bridge?.kill(); } catch {}
-    for (const ext of ['.jsonl', '.terminal']) await fsp.rm(path.join(STATE, s.id + ext), { force: true });
+    for (const ext of ['.jsonl', '.terminal', '.terminal.1']) await fsp.rm(path.join(STATE, s.id + ext), { force: true });
     return json(res, 200, { ok: true });
   }
   if (action === 'stop' && req.method === 'POST') {
@@ -1637,8 +2381,10 @@ async function route(req, res) {
     clearScrollSync(s);
     cancelBridgeIdle(s);
     closeCmdBridge(s);
-    terminateSession(s, { killSession: false });
+    await terminateSession(s, { killSession: false });
     s.state = 'ended';
+    clearSessionInteraction(s);
+    clearSessionVoice(s);
     append(s, { type: 'stopped' });
     save();
     return json(res, 200, { ok: true });
@@ -1651,9 +2397,12 @@ async function route(req, res) {
     if (!text || text.includes('\0')) throw new ApiError(400, 'Text ist leer.');
     await pastePrompt(s, text);
     if (b.enter) {
-      await new Promise(r => setTimeout(r, 60));
+      const pasteDelay = Math.min(200, 60 + Math.floor(text.length / 2000) * 20);
+      await new Promise(r => setTimeout(r, pasteDelay));
       key(s, 'enter');
       append(s, { type: 'prompt', text });
+      transcriptHub.notePromptSent(s.id, text);
+      scheduleFastSample(250);
     }
     s.updated = Date.now();
     save();
@@ -1663,30 +2412,269 @@ async function route(req, res) {
     const b = await body(req, 512 * 1024);
     const text = String(b.text || '');
     if (!text.trim() || text.includes('\0')) throw new ApiError(400, 'Nachricht ist leer.');
-    await pastePrompt(s, text);
-    await new Promise(r => setTimeout(r, 60));
-    key(s, 'enter');
-    append(s, { type: 'prompt', text });
+    const clientMsgId = typeof b.clientMsgId === 'string' && b.clientMsgId.trim() ? b.clientMsgId.trim().slice(0, 128) : '';
+    if (!clientMsgId) {
+      transcriptHub.notePromptSent(s.id, text);
+      await pastePrompt(s, text);
+      const pasteDelay = Math.min(200, 60 + Math.floor(text.length / 2000) * 20);
+      await new Promise(r => setTimeout(r, pasteDelay));
+      key(s, 'enter');
+      append(s, { type: 'prompt', text });
+      s.updated = Date.now();
+      save();
+      return json(res, 200, { ok: true });
+    }
+
+    if (s.state === 'ended' || (await infoAsync(s, 1000))[0] === '1') {
+      throw new ApiError(409, 'Diese Sitzung ist beendet. Im Verlauf fortsetzen.');
+    }
+    const attachments = Array.isArray(b.attachments) ? b.attachments : [];
+    const when = b.when === 'idle' ? 'idle' : 'now';
+    const live = await refreshLiveBeforePrompt(s);
+    const hasInteraction = !!(s.rt?.interaction || live.state === 'input');
+
+    if (hasInteraction && when !== 'idle') {
+      return json(res, 409, { error: 'Interaktion offen.', interaction: s.rt?.interaction || null });
+    }
+
+    const queueMode = AGENTS[s.agent]?.queue || 'deck';
+    const shouldQueue = when === 'idle' || hasInteraction || (live.state === 'working' && queueMode === 'deck');
+    if (shouldQueue) {
+      outbox.enqueue(s.id, { clientMsgId, text, attachments, state: 'queued' });
+      scheduleFastSample(500);
+      return json(res, 200, { ok: true, clientMsgId, state: 'queued' });
+    }
+
+    outbox.enqueue(s.id, { clientMsgId, text, attachments, state: 'sending' });
+    try {
+      transcriptHub.notePromptSent(s.id, text);
+      await pastePrompt(s, text);
+      const pasteDelay = Math.min(200, 60 + Math.floor(text.length / 2000) * 20);
+      await new Promise(r => setTimeout(r, pasteDelay));
+      key(s, 'enter');
+      append(s, { type: 'prompt', text, clientMsgId });
+      s.updated = Date.now();
+      s.lastInputAt = Date.now();
+      save();
+      scheduleFastSample(350);
+      if (transcriptHub.hasAdapter(s.agent)) {
+        outbox.markSent(s.id, clientMsgId);
+        return json(res, 200, { ok: true, clientMsgId, state: 'sent' });
+      }
+      outbox.markDelivered(s.id, clientMsgId);
+      return json(res, 200, { ok: true, clientMsgId, state: 'delivered' });
+    } catch (err) {
+      outbox.markFailed(s.id, clientMsgId, err?.message || 'Senden fehlgeschlagen');
+      throw err;
+    }
+  }
+  if (action.startsWith('outbox/') && req.method === 'DELETE') {
+    const clientMsgId = decodeURIComponent(action.slice('outbox/'.length));
+    if (!clientMsgId) throw new ApiError(400, 'ID fehlt.');
+    const removed = outbox.withdraw(s.id, clientMsgId);
+    if (!removed) throw new ApiError(404, 'Nachricht nicht in Warteschlange.');
+    return json(res, 200, removed);
+  }
+  if (action === 'answer' && req.method === 'POST') {
+    if (s.state === 'ended' || (await infoAsync(s, 1000))[0] === '1') {
+      throw new ApiError(409, 'Diese Sitzung ist beendet. Im Verlauf fortsetzen.');
+    }
+    const b = await body(req, 512 * 1024);
+    let rawText = '';
+    try {
+      rawText = await tmuxAsync(s, ['capture-pane', '-p', '-t', s.target || (s.tmux + ':0.0')]);
+    } catch {
+      throw new ApiError(409, 'Terminal nicht erreichbar.');
+    }
+    const parsed = readScreen(rawText);
+    const fresh = syncSessionInteraction(s, rawText, parsed);
+    const plan = buildAnswerPlan(fresh, b);
+    if (plan.conflict) {
+      return json(res, 409, { error: 'Dialog hat sich geändert.', interaction: plan.interaction });
+    }
+    if (plan.error) {
+      throw new ApiError(plan.error, plan.message);
+    }
+
+    for (const st of plan.steps) {
+      if (st.type === 'delay') {
+        await new Promise(r => setTimeout(r, st.ms));
+      } else if (st.type === 'input') {
+        input(s, st.data);
+      } else if (st.type === 'key') {
+        key(s, st.key);
+      } else if (st.type === 'paste') {
+        await pastePrompt(s, st.text);
+      }
+    }
+
     s.updated = Date.now();
+    s.lastInputAt = Date.now();
     save();
-    return json(res, 200, { ok: true });
+
+    if (plan.shouldLog) {
+      append(s, {
+        type: 'answer',
+        kind: fresh.kind,
+        option: plan.option,
+        label: plan.label
+      });
+      if (transcriptHub.hasAdapter(s.agent)) {
+        const prefixMap = {
+          approval: 'Freigabe',
+          question: 'Frage',
+          plan: 'Plan',
+          trust: 'Vertrauen',
+          yesno: 'Abfrage',
+          overlay: 'Menü'
+        };
+        const prefix = prefixMap[fresh.kind] || 'Antwort';
+        transcriptHub.addSyntheticItem(s.id, {
+          kind: 'system',
+          text: `${prefix}: ${plan.label}`,
+          meta: {
+            subtype: 'answer',
+            kind: fresh.kind,
+            option: plan.option,
+            label: plan.label
+          }
+        });
+      }
+    }
+
+    setTimeout(() => sampleScreens().catch(() => {}), 260).unref?.();
+    setTimeout(() => sampleScreens().catch(() => {}), 850).unref?.();
+    return json(res, 200, { ok: true, kind: fresh.kind, label: plan.label });
+  }
+  if (action === 'find-files' && req.method === 'GET') {
+    const q = (url.searchParams.get('q') || '').trim().toLowerCase();
+    const all = await listSessionFiles(s);
+    const matches = [];
+    for (const rel of all) {
+      if (!q) {
+        matches.push({ rel, path: path.join(s.cwd, rel), score: 0 });
+      } else {
+        const low = rel.toLowerCase();
+        const idx = low.indexOf(q);
+        if (idx >= 0) {
+          const baseIdx = path.basename(low).indexOf(q);
+          matches.push({ rel, path: path.join(s.cwd, rel), score: baseIdx >= 0 ? baseIdx : 100 + idx });
+        } else {
+          // Simple fuzzy subsequence match
+          let qi = 0;
+          for (let i = 0; i < low.length && qi < q.length; i++) {
+            if (low[i] === q[qi]) qi++;
+          }
+          if (qi === q.length) matches.push({ rel, path: path.join(s.cwd, rel), score: 500 + low.length });
+        }
+      }
+      if (!q && matches.length >= 50) break;
+    }
+    if (q) matches.sort((a, b) => a.score - b.score || a.rel.length - b.rel.length);
+    return json(res, 200, { files: matches.slice(0, 50).map(({ rel, path: fullPath }) => ({ rel, path: fullPath })) });
+  }
+  if (action === 'chat' && req.method === 'GET') {
+    if (!transcriptHub.hasAdapter(s.agent)) {
+      return json(res, 200, { supported: false, items: [], hasMore: false, rev: 0, meta: {}, interaction: s.rt?.interaction || null, voice: s.rt?.voice || null, outbox: outbox.list(s.id) });
+    }
+    await transcriptHub.refresh(s);
+    const beforeRaw = url.searchParams.get('before');
+    const before = beforeRaw !== null && /^\d+$/.test(beforeRaw) ? Number(beforeRaw) : null;
+    const limit = boundedNumber(url.searchParams.get('limit'), 1, 400, 80);
+    const q = url.searchParams.get('q') || '';
+    const pg = transcriptHub.page(s, { before, limit, q });
+    return json(res, 200, { supported: true, ...pg, interaction: s.rt?.interaction || null, voice: s.rt?.voice || null, outbox: outbox.list(s.id) });
+  }
+  if (action.startsWith('chat/item/') && req.method === 'GET') {
+    const itemId = decodeURIComponent(action.slice('chat/item/'.length));
+    if (!itemId) throw new ApiError(400, 'Item-ID fehlt.');
+    const item = await transcriptHub.full(s, itemId);
+    if (!item) throw new ApiError(404, 'Eintrag nicht gefunden.');
+    return json(res, 200, item);
+  }
+  if (action.startsWith('chat/blob/') && req.method === 'GET') {
+    const sha1 = action.slice('chat/blob/'.length);
+    if (!/^[a-f0-9]{40}$/.test(sha1)) throw new ApiError(400, 'Ungültige Blob-ID.');
+    const info = transcriptHub.blobPath(sha1);
+    if (!info) throw new ApiError(404, 'Bild nicht gefunden.');
+    const etag = `"${sha1}"`;
+    if (req.headers['if-none-match'] === etag) {
+      res.writeHead(304, { ETag: etag, 'Cache-Control': 'private, max-age=31536000, immutable' });
+      return res.end();
+    }
+    res.setHeader('Content-Type', info.mime);
+    res.setHeader('Content-Length', info.bytes);
+    res.setHeader('ETag', etag);
+    res.setHeader('Cache-Control', 'private, max-age=31536000, immutable');
+    return fs.createReadStream(info.filePath).pipe(res);
   }
   if (action === 'transcript') {
     if (url.searchParams.has('before') && s.nativeId) {
+      if (transcriptHub.hasAdapter(s.agent)) {
+        return json(res, 200, await transcriptHub.toLegacyTranscript(s, {
+          before: boundedNumber(url.searchParams.get('before'), 0, 1000000000, 0),
+          limit: 300
+        }));
+      }
       return json(res, 200, await history({ action: 'messages', agent: s.agent, id: s.nativeId, before: boundedNumber(url.searchParams.get('before'), 0, 1000000, 0), limit: 300 }));
     }
     return json(res, 200, await transcript(s));
   }
   if (action === 'terminal-log') {
     const lp = path.join(STATE, s.id + '.terminal');
-    if (!fs.existsSync(lp)) throw new ApiError(404, 'Für übernommene Sitzungen ist nur der tmux-Verlauf verfügbar.');
-    res.setHeader('Content-Type', 'application/octet-stream');
+    if (!fs.existsSync(lp) && !fs.existsSync(lp + '.1')) {
+      throw new ApiError(404, 'Für übernommene Sitzungen ist nur der tmux-Verlauf verfügbar.');
+    }
     res.setHeader('Content-Disposition', `attachment; filename="terminal-${s.id}.ansi"`);
-    return fs.createReadStream(lp).pipe(res);
+    const ok = await streamTermLog(lp, res);
+    if (!ok) throw new ApiError(404, 'Für übernommene Sitzungen ist nur der tmux-Verlauf verfügbar.');
+    return;
   }
-  if (action === 'snapshot') return json(res, 200, { text: info(s)[2] ? tmux(s, ['capture-pane', '-p', '-t', s.target || (s.tmux + ':0.0'), '-S', '-5000']) : '' });
+  if (action === 'snapshot') {
+    const d = await infoAsync(s, 0);
+    return json(res, 200, { text: d[2] ? await tmuxAsync(s, ['capture-pane', '-p', '-t', s.target || (s.tmux + ':0.0'), '-S', '-5000']) : '' });
+  }
   if (action === 'export') {
     const type = url.searchParams.get('format') || 'md';
+    if (transcriptHub.hasAdapter(s.agent)) {
+      await transcriptHub.attach(s);
+      const fullData = transcriptHub.allItems(s);
+      let data;
+      if (type === 'json') {
+        data = JSON.stringify({ session: publicSession(s), meta: fullData.meta, items: fullData.items }, null, 2);
+      } else {
+        const blocks = [`# ${s.title}`];
+        for (const it of fullData.items) {
+          if (it.kind === 'turn-end') continue;
+          if (it.kind === 'user') {
+            blocks.push(`## User\n\n${it.text || ''}`);
+          } else if (it.kind === 'assistant') {
+            blocks.push(`## ${AGENTS[s.agent]?.name || s.agent}\n\n${it.text || ''}`);
+          } else if (it.kind === 'thinking') {
+            blocks.push(`### Thinking\n\n${it.text || '_Denkprozess (verborgen)_'}`);
+          } else if (it.kind === 'tool' && it.tool) {
+            const tl = [`### Tool: ${it.tool.name} — ${it.tool.title} [${it.tool.status}]`];
+            if (it.tool.subtitle) tl.push(it.tool.subtitle);
+            if (Array.isArray(it.tool.diff) && it.tool.diff.length) {
+              const diffTxt = it.tool.diff.map(h => `@@ -${h.oldStart},${h.oldLines} +${h.newStart},${h.newLines} @@\n${(h.lines || []).join('\n')}`).join('\n');
+              tl.push('```diff\n' + diffTxt + '\n```');
+            } else if (it.tool.preview) {
+              tl.push('```\n' + it.tool.preview + '\n```');
+            }
+            blocks.push(tl.join('\n\n'));
+          } else if (it.kind === 'media' && Array.isArray(it.media) && it.media.length) {
+            const imgs = it.media.map(m => `- ${m.path ? path.basename(m.path) : 'Bild'}${m.path ? ` (${m.path})` : ''}`).join('\n');
+            blocks.push(`### ${serverT(activeLang(), 'media_new_in_step')}\n\n${imgs}`);
+          } else if (it.kind === 'system' && it.text) {
+            blocks.push(`_${it.text}_`);
+          }
+        }
+        data = blocks.join('\n\n');
+      }
+      res.setHeader('Content-Type', type === 'json' ? 'application/json' : 'text/markdown; charset=utf-8');
+      res.setHeader('Content-Disposition', `attachment; filename="agent-deck-local-${s.id}.${type === 'json' ? 'json' : 'md'}"`);
+      return res.end(data);
+    }
     let t = await transcript(s);
     if (s.nativeId) {
       const parts = [];
@@ -1706,6 +2694,42 @@ async function route(req, res) {
     return res.end(data);
   }
   if (action === 'uploads' && req.method === 'POST') return json(res, 201, await multipart(req, s));
+  if (action === 'browser-shot' && req.method === 'POST') {
+    const b = await body(req, 16 * 1024);
+    let shot;
+    try {
+      shot = await nativeBrowser.forward('POST', '/screenshot', { format: 'jpeg', fullPage: !!(b.fullPage ?? b.full) }, 20000);
+    } catch {
+      throw new ApiError(503, serverT(activeLang(), 'browser_offline'));
+    }
+    const rawB64 = typeof shot?.data === 'string' ? shot.data.replace(/^data:[^;]+;base64,/i, '').trim() : '';
+    const buf = rawB64 ? Buffer.from(rawB64, 'base64') : Buffer.alloc(0);
+    if (!buf.length || buf.length > 12 * 1024 * 1024) {
+      throw new ApiError(502, serverT(activeLang(), 'browser_offline'));
+    }
+    const folder = path.join(STATE, 'uploads', s.id);
+    await fsp.mkdir(folder, { recursive: true, mode: 0o700 });
+    const stamp = new Date().toISOString().replace(/[-:]/g, '').replace('T', '-').slice(0, 15);
+    const name = `browser-${stamp}-${crypto.randomBytes(2).toString('hex')}.jpg`;
+    const dest = path.join(folder, name);
+    await fsp.writeFile(dest, buf, { mode: 0o600 });
+    const fileObj = { name, path: dest, mime: 'image/jpeg', size: buf.length };
+    const ref = await blobStore.putFile(dest, {
+      itemTimeMs: Date.now(),
+      origin: 'upload',
+      allowFileFn: p => filePath(s, p)
+    }).catch(() => null);
+    if (ref) {
+      fileObj.blob = ref.blob;
+      if (ref.w) fileObj.w = ref.w;
+      if (ref.h) fileObj.h = ref.h;
+    }
+    append(s, { type: 'upload', files: [fileObj] });
+    s.rt ||= {};
+    s.rt.artifactsCache = null;
+    broadcastAll({ type: 'artifacts:changed', id: s.id });
+    return json(res, 201, fileObj);
+  }
   if (action === 'schedule' && req.method === 'GET') return json(res, 200, schedules.filter(x => x.session === s.id));
   if (action === 'schedule' && req.method === 'POST') {
     const b = await body(req);
@@ -1773,8 +2797,10 @@ async function route(req, res) {
   if (action === 'git') {
     try {
       const opts = { cwd: s.cwd, maxBuffer: 4 * 1024 * 1024 };
-      const status = run('git', ['status', '--short', '--branch'], opts);
-      const diff = run('git', ['diff', '--no-ext-diff', '--no-color', 'HEAD'], opts);
+      const [status, diff] = await Promise.all([
+        runAsync('git', ['status', '--short', '--branch'], opts),
+        runAsync('git', ['diff', '--no-ext-diff', '--no-color', 'HEAD'], opts)
+      ]);
       return json(res, 200, { status, diff });
     } catch {
       return json(res, 200, { status: 'Kein Git-Repository oder noch kein Commit.', diff: '' });
@@ -1870,12 +2896,52 @@ server.on('upgrade', (req, socket, head) => {
 
 wss.on('connection', ws => {
   ws.on('error', () => {});
+  ws._view = 'terminal';
+  ws._drawer = false;
+  ws._termDirty = false;
+  ws._awaitingSnapshot = false;
+  ws._hasTermSnapshot = false;
+  ws._lastSoftSnapAt = 0;
+  ws._lastSnapHash = '';
+  ws._chatSubs = new Set();
   let selected = null, authenticated = false, alive = true;
+
+  async function syncClientTerminal(s, { cols, rows, forceFull = false } = {}) {
+    if (!s || ws.readyState !== 1 || !s.clients?.has(ws) || !wantsTerminal(ws)) return;
+    cancelBridgeIdle(s);
+    const resized = (cols && rows) ? resizeTerminal(s, { cols, rows }) : false;
+    const neededConnect = !s.bridge;
+    const needsSnapshot = forceFull || resized || neededConnect || ws._termDirty || !ws._hasTermSnapshot;
+    if (!needsSnapshot) return;
+    ws._awaitingSnapshot = true;
+    let seqBefore = s.outputSeq || 0;
+    try {
+      await connect(s);
+      if (s.bridge?.ready && (neededConnect || !s.bridge.pty)) {
+        await s.bridge.ready;
+      }
+      if (resized || neededConnect) {
+        await new Promise(r => setTimeout(r, 65));
+      }
+      if (ws.readyState !== 1 || !s.clients?.has(ws) || !wantsTerminal(ws)) return;
+      seqBefore = s.outputSeq || 0;
+      ws._termDirty = false;
+      ws._hasTermSnapshot = true;
+      await sendSnapshot(s, ws, { soft: false });
+      checkMode(s, ws);
+      if (neededConnect || resized) redrawTerminal(s);
+    } finally {
+      ws._awaitingSnapshot = false;
+    }
+    if ((s.outputSeq || 0) !== seqBefore && wantsTerminal(ws)) {
+      scheduleScrollSync(s, true);
+    }
+  }
   const timeout = setTimeout(() => { if (!authenticated) ws.close(1008, 'Anmeldung erforderlich'); }, 5000);
   ws.on('pong', () => { alive = true; });
   ws.isAlive = () => alive;
   ws.pingCheck = () => { if (!alive) return ws.terminate(); alive = false; try { ws.ping(); } catch {} };
-  ws.on('message', raw => {
+  ws.on('message', async raw => {
     try {
       const msg = JSON.parse(raw);
       if (!authenticated) {
@@ -1885,6 +2951,8 @@ wss.on('connection', ws => {
         }
         authenticated = true;
         ws._authed = true;
+        if (ALLOWED_VIEWS.has(msg.view)) ws._view = msg.view;
+        if (typeof msg.drawer === 'boolean') ws._drawer = msg.drawer;
         if (typeof msg.visible === 'boolean' || typeof msg.clientId === 'string') {
           updateWsPresence(ws, {
             clientId: msg.clientId,
@@ -1893,29 +2961,49 @@ wss.on('connection', ws => {
           });
         }
         clearTimeout(timeout);
-        ws.send(JSON.stringify({ type: 'ready' }));
+        wsSend(ws, { type: 'ready', assetVersion: ASSET_VERSION });
         const now = Date.now();
         const statusList = [...sessions.values()].filter(x => !x.archived).map(x => {
           const live = computeSessionLive(x, now);
           return { id: x.id, state: x.state, liveState: live.state, liveStatus: live.status, liveDetail: live.detail, liveSince: live.since };
         });
-        if (statusList.length) ws.send(JSON.stringify({ type: 'status', sessions: statusList }));
+        if (statusList.length) wsSend(ws, { type: 'status', sessions: statusList });
         return;
       }
       if (selected && !sessions.has(selected.id)) selected = null;
-      if (msg.type === 'subscribe') {
+      if (msg.type === 'view') {
+        if (ALLOWED_VIEWS.has(msg.view)) ws._view = msg.view;
+        if (typeof msg.drawer === 'boolean') ws._drawer = msg.drawer;
+        if (selected) {
+          if (wantsTerminal(ws)) {
+            await syncClientTerminal(selected, { cols: msg.cols, rows: msg.rows });
+          } else {
+            ws._termDirty = true;
+            ws._awaitingSnapshot = false;
+            if (!anyClientWantsTerminal(selected)) {
+              clearScrollSync(selected);
+              scheduleBridgeIdle(selected);
+            }
+          }
+        }
+      } else if (msg.type === 'subscribe') {
         if (selected && selected.id !== msg.id) {
           selected.clients.delete(ws);
           scheduleBridgeIdle(selected);
         }
+        if (ALLOWED_VIEWS.has(msg.view)) ws._view = msg.view;
+        if (typeof msg.drawer === 'boolean') ws._drawer = msg.drawer;
         selected = session(msg.id);
         selected.clients.add(ws);
-        if (msg.cols && msg.rows) resizeTerminal(selected, msg);
-        connect(selected);
-        sendSnapshot(selected, ws).catch(() => {});
-        checkMode(selected, ws);
-        redrawTerminal(selected);
-        ws.send(JSON.stringify({ type: 'session', session: publicSession(selected) }));
+        if (wantsTerminal(ws)) {
+          await syncClientTerminal(selected, { cols: msg.cols, rows: msg.rows, forceFull: true });
+        } else {
+          ws._termDirty = true;
+          ws._hasTermSnapshot = false;
+          ws._awaitingSnapshot = false;
+          if (!anyClientWantsTerminal(selected)) scheduleBridgeIdle(selected);
+        }
+        wsSend(ws, { type: 'session', session: publicSession(selected) });
       } else if (msg.type === 'input' && selected) {
         input(selected, msg.data);
       } else if (msg.type === 'key' && selected) {
@@ -1923,16 +3011,54 @@ wss.on('connection', ws => {
       } else if (msg.type === 'resize' && selected && selected.socket !== 'default') {
         if (resizeTerminal(selected, msg)) redrawTerminal(selected);
       } else if (msg.type === 'resync' && selected) {
-        sendSnapshot(selected, ws, { soft: true }).catch(() => {});
+        if (wantsTerminal(ws)) {
+          if (msg.full) {
+            await syncClientTerminal(selected, { cols: msg.cols, rows: msg.rows, forceFull: true });
+          } else {
+            sendSnapshot(selected, ws, { soft: true }).catch(() => {});
+            checkMode(selected, ws);
+          }
+        }
       } else if (msg.type === 'presence') {
         updateWsPresence(ws, {
           clientId: msg.clientId,
           visible: !!msg.visible,
           sessionId: msg.visible ? (msg.sessionId || null) : null
         });
+      } else if (msg.type === 'chat:subscribe' || msg.type === 'chat:resync') {
+        const target = session(msg.id);
+        if (!ws._chatSubs.has(target.id)) {
+          ws._chatSubs.add(target.id);
+          await transcriptHub.subscribe(target);
+        }
+        await transcriptHub.refresh(target);
+        if (target.state === 'running' && target.agent !== 'shell') {
+          await refreshLiveBeforePrompt(target);
+        }
+        const since = msg.since !== undefined && msg.since !== null ? Number(msg.since) : null;
+        const limit = boundedNumber(msg.limit, 1, 400, 80);
+        const pg = transcriptHub.page(target, { since, limit });
+        wsSend(ws, {
+          type: 'chat:init',
+          id: target.id,
+          supported: transcriptHub.hasAdapter(target.agent),
+          rev: pg.rev,
+          items: pg.items,
+          hasMore: pg.hasMore,
+          meta: pg.meta,
+          interaction: target.rt?.interaction || null,
+          voice: target.rt?.voice || null,
+          outbox: outbox.list(target.id)
+        });
+      } else if (msg.type === 'chat:unsubscribe') {
+        if (msg.id && ws._chatSubs.delete(msg.id)) {
+          transcriptHub.unsubscribe(msg.id);
+        }
+      } else if (msg.type === 'perf' && perf.enabled) {
+        perf.recordClient(msg);
       }
     } catch (e) {
-      try { ws.send(JSON.stringify({ type: 'error', error: e.status ? e.message : 'Verbindung konnte nicht verarbeitet werden.' })); } catch {}
+      wsSend(ws, { type: 'error', error: e.status ? e.message : 'Verbindung konnte nicht verarbeitet werden.' });
     }
   });
   ws.on('close', () => {
@@ -1940,6 +3066,10 @@ wss.on('connection', ws => {
     if (ws._visible && ws._viewedSessionId) {
       const viewed = sessions.get(ws._viewedSessionId);
       if (viewed) viewed.lastViewedAt = Date.now();
+    }
+    if (ws._chatSubs?.size) {
+      for (const sid of ws._chatSubs) transcriptHub.unsubscribe(sid);
+      ws._chatSubs.clear();
     }
     if (selected) {
       selected.clients.delete(ws);
@@ -1954,11 +3084,19 @@ setInterval(() => {
 }, 25000).unref();
 
 setInterval(async () => {
+  for (const s of sessions.values()) {
+    try {
+      await rotateTermLog(path.join(STATE, s.id + '.terminal'), TERMLOG_MAX_BYTES);
+    } catch {}
+  }
+}, 5 * 60 * 1000).unref();
+
+setInterval(async () => {
   for (const task of schedules) {
     if (task.state !== 'geplant' || task.due > Date.now()) continue;
     const s = sessions.get(task.session);
     try {
-      if (!s || !exists(s) || (await infoAsync(s, 0))[0] === '1') throw new Error('Sitzung beendet');
+      if (!s || !(await existsAsync(s)) || (await infoAsync(s, 0))[0] === '1') throw new Error('Sitzung beendet');
       await pastePrompt(s, task.text);
       key(s, 'enter');
       append(s, { type: 'prompt', text: task.text, scheduled: true });
@@ -1971,10 +3109,10 @@ setInterval(async () => {
   }
 }, 15000).unref();
 
-pruneDeadOrphanSessions();
+pruneDeadOrphanSessionsAsync().catch(() => {});
 server.listen(PORT, '127.0.0.1', () => {
   console.log(`Agent Deck Local ${VERSION} ready on http://127.0.0.1:${PORT} (preview :${PREVIEW_PORT})`);
-  if (!usageCache.updatedAt || Date.now() - usageCache.updatedAt >= USAGE_TTL_MS) {
+  if (!NO_USAGE && (!usageCache.updatedAt || Date.now() - usageCache.updatedAt >= USAGE_TTL_MS)) {
     setTimeout(() => refreshUsage({ force: false }).catch(() => {}), 2500).unref();
   }
 });
@@ -1982,7 +3120,15 @@ server.listen(PORT, '127.0.0.1', () => {
 process.on('uncaughtException', err => { console.error('[uncaughtException]', err?.stack || err); });
 process.on('unhandledRejection', err => { console.error('[unhandledRejection]', err?.stack || err); });
 process.on('SIGTERM', () => {
+  shuttingDown = true;
+  if (fastSampleTimer) { clearTimeout(fastSampleTimer); fastSampleTimer = null; }
+  if (sessionsChangedTimer) { clearTimeout(sessionsChangedTimer); sessionsChangedTimer = null; }
+  if (usageDeferTimer) { clearTimeout(usageDeferTimer); usageDeferTimer = null; }
+  perf.stop();
+  try { outbox.stop(); } catch {}
+  try { transcriptHub.stop(); } catch {}
   save();
+  try { nativeBrowser.shutdownSync(); } catch {}
   for (const s of sessions.values()) {
     try { s.bridge?.kill(); } catch {}
     closeCmdBridge(s);

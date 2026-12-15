@@ -1,5 +1,5 @@
 #!/data/data/app.agdeck/files/usr/bin/bash
-# agdeck-robust: deck-heal v4
+# agdeck-robust: deck-heal v5
 # deck-heal – hält die Robustheits-Bausteine von Agent Deck installiert und repariert sie,
 # z. B. nachdem ein App-Update Dateien überschrieben hat.
 #
@@ -73,6 +73,7 @@ install_component glibc-direct.py "$P/libexec/agdeck/glibc-direct.py"  644
 install_component agdeck-guard.py "$P/libexec/agdeck/agdeck-guard.py"  644
 install_component agdeck-env.sh   "$P/etc/profile.d/agdeck-env.sh"     644
 install_component deck-agents     "$P/bin/deck-agents"                 755
+install_component deck-browser    "$P/bin/deck-browser"                755
 [[ -d $H/.local/share/claude/versions || -e $P/bin/claude ]] && install_component claude "$P/bin/claude" 755
 [[ -d $P/libexec/agdeck/agy ]]                                && install_component agy      "$P/bin/agy"      755
 [[ -x $P/libexec/agdeck/opencode/opencode ]]                  && install_component opencode "$P/bin/opencode" 755

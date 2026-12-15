@@ -424,7 +424,18 @@ def parse_grok_usage(screen):
     }
 
 
+def _is_unauthenticated_screen(scr):
+    lo = str(scr or '').lower()
+    return any(tok in lo for tok in (
+        'not logged in', 'please log in', 'sign in', 'login required',
+        'unauthorized', 'invalid api key', 'authenticate', 'run /login',
+        'select login method'
+    ))
+
+
 def probe_codex():
+    if not CODEX_BIN or not os.path.exists(CODEX_BIN):
+        return {'weekly': None, 'fiveHour': None, 'weeklyReset': '', 'fiveHourReset': '', 'ok': False, 'reason': 'not_installed'}
     env = clean_env()
     p = None
     try:
@@ -457,6 +468,9 @@ def probe_codex():
             except ValueError:
                 continue
             if j.get('id') == 2:
+                err_msg = str((j.get('error') or {}).get('message') or '')
+                if err_msg and _is_unauthenticated_screen(err_msg):
+                    return {'weekly': None, 'fiveHour': None, 'weeklyReset': '', 'fiveHourReset': '', 'ok': False, 'reason': 'unauthenticated'}
                 rl = (j.get('result') or {}).get('rateLimits')
                 return parse_codex_rate_limits(rl)
     except Exception:
@@ -479,6 +493,8 @@ def tmux_cmd(sock, env, *args):
 
 
 def probe_antigravity(sock):
+    if not AGY_BIN or not os.path.exists(AGY_BIN):
+        return {'weekly': None, 'fiveHour': None, 'weeklyReset': '', 'fiveHourReset': '', 'ok': False, 'reason': 'not_installed'}
     env = clean_env()
     sess = 'u-agy'
     try:
@@ -486,6 +502,8 @@ def probe_antigravity(sock):
         for _ in range(32):
             time.sleep(0.25)
             scr = tmux_cmd(sock, env, 'capture-pane', '-p', '-t', sess + ':0.0')
+            if _is_unauthenticated_screen(scr):
+                return {'weekly': None, 'fiveHour': None, 'weeklyReset': '', 'fiveHourReset': '', 'ok': False, 'reason': 'unauthenticated'}
             if 'for shortcuts' in scr.lower() or '>' in scr:
                 break
         time.sleep(0.3)
@@ -502,7 +520,11 @@ def probe_antigravity(sock):
             res = parse_antigravity_usage(scr)
             if res['weekly'] is not None and res['fiveHour'] is not None:
                 return res
-        return parse_antigravity_usage(tmux_cmd(sock, env, 'capture-pane', '-p', '-t', sess + ':0.0'))
+        final_scr = tmux_cmd(sock, env, 'capture-pane', '-p', '-t', sess + ':0.0')
+        res = parse_antigravity_usage(final_scr)
+        if not res['ok'] and _is_unauthenticated_screen(final_scr):
+            res['reason'] = 'unauthenticated'
+        return res
     except Exception:
         return {'weekly': None, 'fiveHour': None, 'weeklyReset': '', 'fiveHourReset': '', 'ok': False}
     finally:
@@ -510,6 +532,8 @@ def probe_antigravity(sock):
 
 
 def probe_claude(sock):
+    if not CLAUDE_BIN or not os.path.exists(CLAUDE_BIN):
+        return {'weekly': None, 'fiveHour': None, 'weeklyReset': '', 'fiveHourReset': '', 'ok': False, 'reason': 'not_installed'}
     probe_dir = STATE / 'usage-probe'
     probe_dir.mkdir(parents=True, exist_ok=True)
     env = clean_env({'IS_SANDBOX': '1'})
@@ -520,6 +544,8 @@ def probe_claude(sock):
             time.sleep(0.25)
             scr = tmux_cmd(sock, env, 'capture-pane', '-p', '-t', sess + ':0.0')
             lo = scr.lower()
+            if _is_unauthenticated_screen(scr):
+                return {'weekly': None, 'fiveHour': None, 'weeklyReset': '', 'fiveHourReset': '', 'ok': False, 'reason': 'unauthenticated'}
             if 'trust this folder' in lo:
                 if re.search(r'❯\s*(?:1\.\s*)?no\b', lo):
                     tmux_cmd(sock, env, 'send-keys', '-t', sess + ':0.0', 'Down')
@@ -548,14 +574,28 @@ def probe_claude(sock):
             res = parse_claude_usage(scr)
             if res['ok'] and 'refreshing usage' not in lo:
                 return res
-        return parse_claude_usage(tmux_cmd(sock, env, 'capture-pane', '-p', '-t', sess + ':0.0'))
+        final_scr = tmux_cmd(sock, env, 'capture-pane', '-p', '-t', sess + ':0.0')
+        res = parse_claude_usage(final_scr)
+        if not res['ok'] and _is_unauthenticated_screen(final_scr):
+            res['reason'] = 'unauthenticated'
+        return res
     except Exception:
         return {'weekly': None, 'fiveHour': None, 'weeklyReset': '', 'fiveHourReset': '', 'ok': False}
     finally:
         kill_pane_tree(sock, sess, env)
 
 
+def _grok_installed():
+    return any(os.path.exists(p) for p in (
+        os.path.join(PREFIX, 'bin', 'grok'),
+        str(HOME / '.grok/bin/grok'),
+        str(HOME / '.local/bin/grok'),
+    ))
+
+
 def probe_grok(sock):
+    if not _grok_installed() or not GROK_BIN or not os.path.exists(GROK_BIN):
+        return {'weekly': None, 'fiveHour': None, 'weeklyReset': '', 'fiveHourReset': '', 'ok': False, 'reason': 'not_installed'}
     env = clean_env()
     sess = 'u-gk'
     try:
@@ -563,6 +603,8 @@ def probe_grok(sock):
         for _ in range(40):
             time.sleep(0.25)
             scr = tmux_cmd(sock, env, 'capture-pane', '-p', '-t', sess + ':0.0')
+            if _is_unauthenticated_screen(scr):
+                return {'weekly': None, 'fiveHour': None, 'weeklyReset': '', 'fiveHourReset': '', 'ok': False, 'reason': 'unauthenticated'}
             if '❯' in scr or 'shortcuts' in scr.lower():
                 break
         time.sleep(0.35)
@@ -579,7 +621,11 @@ def probe_grok(sock):
             res = parse_grok_usage(scr)
             if res['ok']:
                 return res
-        return parse_grok_usage(tmux_cmd(sock, env, 'capture-pane', '-p', '-t', sess + ':0.0'))
+        final_scr = tmux_cmd(sock, env, 'capture-pane', '-p', '-t', sess + ':0.0')
+        res = parse_grok_usage(final_scr)
+        if not res['ok'] and _is_unauthenticated_screen(final_scr):
+            res['reason'] = 'unauthenticated'
+        return res
     except Exception:
         return {'weekly': None, 'fiveHour': None, 'weeklyReset': '', 'fiveHourReset': '', 'ok': False}
     finally:
@@ -589,20 +635,26 @@ def probe_grok(sock):
 def collect_all():
     sock = f'agentendeck-usage-{os.getpid()}'
     env = clean_env()
+    skip = {x.strip() for x in os.environ.get('DECK_USAGE_SKIP', '').split(',') if x.strip()}
+    pause_sec = float(os.environ.get('DECK_USAGE_PAUSE', '2'))
+    probes = [
+        ('antigravity', lambda: probe_antigravity(sock)),
+        ('claude', lambda: probe_claude(sock)),
+        ('codex', probe_codex),
+        ('grok', lambda: probe_grok(sock)),
+    ]
+    todo = [(k, fn) for k, fn in probes if k not in skip]
+    agents = {}
     try:
-        with concurrent.futures.ThreadPoolExecutor(max_workers=4) as ex:
-            futs = {
-                'antigravity': ex.submit(probe_antigravity, sock),
-                'claude': ex.submit(probe_claude, sock),
-                'codex': ex.submit(probe_codex),
-                'grok': ex.submit(probe_grok, sock),
-            }
-            agents = {}
-            for k, fut in futs.items():
+        with concurrent.futures.ThreadPoolExecutor(max_workers=1) as ex:
+            for idx, (k, fn) in enumerate(todo):
+                fut = ex.submit(fn)
                 try:
                     agents[k] = fut.result(timeout=26)
                 except Exception:
                     agents[k] = {'weekly': None, 'fiveHour': None, 'weeklyReset': '', 'fiveHourReset': '', 'ok': False}
+                if idx < len(todo) - 1 and pause_sec > 0:
+                    time.sleep(pause_sec)
         return {'updatedAt': int(time.time() * 1000), 'agents': agents}
     finally:
         try:

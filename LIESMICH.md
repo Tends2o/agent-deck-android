@@ -4,7 +4,7 @@
 
 Starte **Antigravity**, **Claude Code**, **Codex**, **Grok**, **OpenCode**, **Hermes Agent** und ein vollwertiges **Linux-Terminal (Bash)** parallel in einer eigenen, selbstheilenden ARM64-Linux-/tmux-Umgebung auf deinem Smartphone — ohne SSH-Server, ohne Cloud-Zwang und ohne fest einprogrammierte API-Keys.
 
-> **⬇ Fertige APK direkt installieren:** [**AgentDeck-3.3.1.apk (ARM64) herunterladen**](https://github.com/Tends2o/agent-deck-android/releases/latest/download/AgentDeck-3.3.1.apk) · [Alle Releases & SHA-256](https://github.com/Tends2o/agent-deck-android/releases/latest)
+> **⬇ Fertige APK direkt installieren:** [**AgentDeck-3.5.0.apk (ARM64) herunterladen**](https://github.com/Tends2o/agent-deck-android/releases/latest/download/AgentDeck-3.5.0.apk) · [Alle Releases & SHA-256](https://github.com/Tends2o/agent-deck-android/releases/latest)
 >
 > Für die ausführliche englische Startseite mit allen 12 Screenshots siehe [README.md](README.md).
 
@@ -28,13 +28,14 @@ Starte **Antigravity**, **Claude Code**, **Codex**, **Grok**, **OpenCode**, **He
   - Automatische Selbstheilung (`deck-heal`) für `glibc`, sicheres `LD_PRELOAD` und Update-Schutz
 - **Komplette Arbeitsumgebung für unterwegs**:
   - **Live-Terminal (`xterm.js` + `tmux`)** mit D-Pad, Key-Deck, Fokusmodus und automatischer Bestätigungsleiste (`SELECT · ↑ ↓ ↵ OK Esc`)
-  - **Strukturierter Chat** mit Markdown, Codeblöcken, einklappbaren Denk-/Tool-Schritten, Suche und Export
+  - **Chat v2 (Echtzeit)** mit Markdown, Codeblöcken, interaktiven Freigabe-/Frage-/Plan-Karten, Antigravity-Live-Sprache inkl. Transkript & Steuerkarte, Bild-Annotationen, einklappbaren Denk-/Tool-Schritten, Suche, Export und synchronem Terminal-Drawer
+  - **Integrierter Live-Browser (`deck-browser`)** mit Live-Ansicht, Screenshots direkt in den Chat, manueller Übergabe für Login/2FA/CAPTCHA und jederzeit nutzbarem **STOPP**-Button
   - **Dateibrowser & Artefakte** mit Editor, Vorschau für Bilder/PDFs und Upload in den Prompt
   - **Git-Änderungen** mit farbigem Diff — jede Zeile antippbar für direkte Review-Kommentare an den Agenten
   - **Lokale Live-Vorschau** für Dev-Server auf `127.0.0.1` inkl. HMR & WebSockets
 - **9 Sprachen + Auto**: Englisch, Deutsch, Spanisch, Französisch, Italienisch, Portugiesisch, Türkisch, Japanisch und Chinesisch (Web-UI, Server-Meldungen, Android-Benachrichtigungen & Widget).
 - **Spracheingabe & BYOK-API-Keys**:
-  - Diktieren per **Android Lokal** (kostenlos, ohne Key) oder eigenem Key für **Groq Whisper**, **OpenAI**, **OpenRouter** oder **Custom/Self-Hosted Whisper**
+  - Kontinuierliches Diktieren über natürliche Sprechpausen per **Android Lokal** (kostenlos, ohne Key) oder eigenem Key für **Groq Whisper**, **OpenAI**, **OpenRouter** oder **Custom/Self-Hosted Whisper** sowie interaktive **Live-Sprache** direkt im Chat (Antigravity)
   - Optionale Agenten-API-Keys werden ausschließlich lokal in `~/.agent-deck/secrets.json` (`0600`) gespeichert und nur an den jeweils passenden Agenten übergeben.
 - **Sperrbildschirm-Status, Pop-ups & Homescreen-Widget**: Behalte laufende Sitzungen und Rückfragen im Blick, auch wenn die App im Hintergrund läuft.
 
@@ -42,7 +43,7 @@ Starte **Antigravity**, **Claude Code**, **Codex**, **Grok**, **OpenCode**, **He
 
 ## Schnellstart
 
-1. **Fertige APK herunterladen & installieren** — lade die signierte **`AgentDeck-3.3.1.apk`** direkt aus den [GitHub Releases](https://github.com/Tends2o/agent-deck-android/releases/latest) herunter und installiere sie auf deinem Android-Gerät (Android 8.0+, ARM64; ggf. *Unbekannte Apps installieren* erlauben). Alternativ kannst du die APK auch [selbst bauen](#selbst-bauen--testen).
+1. **Fertige APK herunterladen & installieren** — lade die signierte **`AgentDeck-3.5.0.apk`** direkt aus den [GitHub Releases](https://github.com/Tends2o/agent-deck-android/releases/latest) herunter und installiere sie auf deinem Android-Gerät (Android 8.0+, ARM64; ggf. *Unbekannte Apps installieren* erlauben). Alternativ kannst du die APK auch [selbst bauen](#selbst-bauen--testen).
 2. **App öffnen** — beim ersten Start entpackt Agent Deck automatisch seine eigene Linux-Umgebung und startet den lokalen Hintergrunddienst.
 3. **Agenten installieren** — im integrierten Terminal:
    ```bash
@@ -73,7 +74,7 @@ bash tools/new-keystore.sh
 
 # APK bauen und signieren
 bash tools/build.sh
-# Ausgabe: out/AgentDeck-3.3.1.apk
+# Ausgabe: out/AgentDeck-3.5.0.apk
 
 # Automatisierte Tests ausführen
 cd deck && npm test

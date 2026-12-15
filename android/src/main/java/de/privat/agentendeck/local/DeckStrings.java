@@ -89,7 +89,20 @@ final class DeckStrings {
             "w_detail_ended", "Ended · resumable in Deck",
             "w_state_ended", "ENDED",
             "w_now", "now",
-            "w_ago", "%s ago"
+            "w_ago", "%s ago",
+            "br_addr_hint", "Search or enter address…",
+            "br_tabs_title", "Tabs",
+            "br_new_tab", "+ New tab",
+            "br_open_external", "Open in Chrome ↗",
+            "br_agent_working", "Agent controlling: %s",
+            "br_handoff_prefix", "Your turn: %s",
+            "br_blocked", "Stopped — you have control",
+            "br_stop", "STOP",
+            "br_resume", "Hand back",
+            "br_allow_agent", "Allow agent",
+            "br_empty_hint", "Enter an address above or let an agent open a page.",
+            "br_exit_fs", "Exit fullscreen",
+            "br_untitled", "New tab"
         });
 
         put("de", new String[]{
@@ -170,7 +183,20 @@ final class DeckStrings {
             "w_detail_ended", "Beendet · im Deck fortsetzbar",
             "w_state_ended", "BEENDET",
             "w_now", "jetzt",
-            "w_ago", "vor %s"
+            "w_ago", "vor %s",
+            "br_addr_hint", "Suche oder Adresse eingeben…",
+            "br_tabs_title", "Tabs",
+            "br_new_tab", "+ Neuer Tab",
+            "br_open_external", "In Chrome öffnen ↗",
+            "br_agent_working", "Agent steuert: %s",
+            "br_handoff_prefix", "Dein Zug: %s",
+            "br_blocked", "Gestoppt — du hast die Kontrolle",
+            "br_stop", "STOPP",
+            "br_resume", "Freigeben",
+            "br_allow_agent", "Agent erlauben",
+            "br_empty_hint", "Adresse oben eingeben oder eine Seite vom Agenten öffnen lassen.",
+            "br_exit_fs", "Vollbild verlassen",
+            "br_untitled", "Neuer Tab"
         });
 
         put("es", new String[]{
@@ -251,7 +277,20 @@ final class DeckStrings {
             "w_detail_ended", "Finalizado · reanudable en Deck",
             "w_state_ended", "FIN",
             "w_now", "ahora",
-            "w_ago", "hace %s"
+            "w_ago", "hace %s",
+            "br_addr_hint", "Buscar o introducir dirección…",
+            "br_tabs_title", "Pestañas",
+            "br_new_tab", "+ Nueva pestaña",
+            "br_open_external", "Abrir en Chrome ↗",
+            "br_agent_working", "Agente controlando: %s",
+            "br_handoff_prefix", "Tu turno: %s",
+            "br_blocked", "Detenido — tienes el control",
+            "br_stop", "DETENER",
+            "br_resume", "Devolver",
+            "br_allow_agent", "Permitir agente",
+            "br_empty_hint", "Introduce una dirección arriba o deja que un agente abra una página.",
+            "br_exit_fs", "Salir de pantalla completa",
+            "br_untitled", "Nueva pestaña"
         });
 
         put("fr", new String[]{
@@ -332,7 +371,20 @@ final class DeckStrings {
             "w_detail_ended", "Terminé · reprenable dans Deck",
             "w_state_ended", "FIN",
             "w_now", "maintenant",
-            "w_ago", "il y a %s"
+            "w_ago", "il y a %s",
+            "br_addr_hint", "Rechercher ou saisir une adresse…",
+            "br_tabs_title", "Onglets",
+            "br_new_tab", "+ Nouvel onglet",
+            "br_open_external", "Ouvrir dans Chrome ↗",
+            "br_agent_working", "Agent actif : %s",
+            "br_handoff_prefix", "À vous : %s",
+            "br_blocked", "Arrêté — vous avez la main",
+            "br_stop", "STOP",
+            "br_resume", "Rendre la main",
+            "br_allow_agent", "Autoriser l’agent",
+            "br_empty_hint", "Saisissez une adresse ci-dessus ou laissez un agent ouvrir une page.",
+            "br_exit_fs", "Quitter le plein écran",
+            "br_untitled", "Nouvel onglet"
         });
 
         put("it", new String[]{
@@ -413,7 +465,20 @@ final class DeckStrings {
             "w_detail_ended", "Terminato · riprendibile in Deck",
             "w_state_ended", "FINE",
             "w_now", "ora",
-            "w_ago", "%s fa"
+            "w_ago", "%s fa",
+            "br_addr_hint", "Cerca o inserisci indirizzo…",
+            "br_tabs_title", "Schede",
+            "br_new_tab", "+ Nuova scheda",
+            "br_open_external", "Apri in Chrome ↗",
+            "br_agent_working", "Agente attivo: %s",
+            "br_handoff_prefix", "Tocca a te: %s",
+            "br_blocked", "Fermato — hai il controllo",
+            "br_stop", "STOP",
+            "br_resume", "Rilascia",
+            "br_allow_agent", "Consenti agente",
+            "br_empty_hint", "Inserisci un indirizzo sopra o lascia che un agente apra una pagina.",
+            "br_exit_fs", "Esci da schermo intero",
+            "br_untitled", "Nuova scheda"
         });
 
         put("pt", new String[]{
@@ -494,7 +559,20 @@ final class DeckStrings {
             "w_detail_ended", "Encerrado · retomável no Deck",
             "w_state_ended", "FIM",
             "w_now", "agora",
-            "w_ago", "há %s"
+            "w_ago", "há %s",
+            "br_addr_hint", "Pesquisar ou inserir endereço…",
+            "br_tabs_title", "Abas",
+            "br_new_tab", "+ Nova aba",
+            "br_open_external", "Abrir no Chrome ↗",
+            "br_agent_working", "Agente controlando: %s",
+            "br_handoff_prefix", "Sua vez: %s",
+            "br_blocked", "Parado — você tem o controle",
+            "br_stop", "PARAR",
+            "br_resume", "Liberar",
+            "br_allow_agent", "Permitir agente",
+            "br_empty_hint", "Digite um endereço acima ou deixe um agente abrir uma página.",
+            "br_exit_fs", "Sair da tela cheia",
+            "br_untitled", "Nova aba"
         });
 
         put("tr", new String[]{
@@ -575,7 +653,20 @@ final class DeckStrings {
             "w_detail_ended", "Bitti · Deck’te devam edilebilir",
             "w_state_ended", "BİTTİ",
             "w_now", "şimdi",
-            "w_ago", "%s önce"
+            "w_ago", "%s önce",
+            "br_addr_hint", "Ara veya adres gir…",
+            "br_tabs_title", "Sekmeler",
+            "br_new_tab", "+ Yeni sekme",
+            "br_open_external", "Chrome’da aç ↗",
+            "br_agent_working", "Ajan yönetiyor: %s",
+            "br_handoff_prefix", "Sıra sende: %s",
+            "br_blocked", "Durduruldu — kontrol sende",
+            "br_stop", "DURDUR",
+            "br_resume", "Geri ver",
+            "br_allow_agent", "Ajana izin ver",
+            "br_empty_hint", "Yukarıya adres girin veya ajanın bir sayfa açmasını bekleyin.",
+            "br_exit_fs", "Tam ekrandan çık",
+            "br_untitled", "Yeni sekme"
         });
 
         put("ja", new String[]{
@@ -656,7 +747,20 @@ final class DeckStrings {
             "w_detail_ended", "終了 · Deckで再開可能",
             "w_state_ended", "終了",
             "w_now", "今",
-            "w_ago", "%s前"
+            "w_ago", "%s前",
+            "br_addr_hint", "検索またはURLを入力…",
+            "br_tabs_title", "タブ",
+            "br_new_tab", "+ 新しいタブ",
+            "br_open_external", "Chromeで開く ↗",
+            "br_agent_working", "エージェント操作中: %s",
+            "br_handoff_prefix", "あなたの番: %s",
+            "br_blocked", "停止中 — あなたが操作中",
+            "br_stop", "停止",
+            "br_resume", "返す",
+            "br_allow_agent", "エージェントを許可",
+            "br_empty_hint", "上の欄にURLを入力するか、エージェントにページを開かせてください。",
+            "br_exit_fs", "全画面を終了",
+            "br_untitled", "新しいタブ"
         });
 
         put("zh", new String[]{
@@ -737,7 +841,20 @@ final class DeckStrings {
             "w_detail_ended", "已结束 · 可在 Deck 恢复",
             "w_state_ended", "已结束",
             "w_now", "刚刚",
-            "w_ago", "%s前"
+            "w_ago", "%s前",
+            "br_addr_hint", "搜索或输入网址…",
+            "br_tabs_title", "标签页",
+            "br_new_tab", "+ 新建标签页",
+            "br_open_external", "在 Chrome 中打开 ↗",
+            "br_agent_working", "代理控制中: %s",
+            "br_handoff_prefix", "轮到你了: %s",
+            "br_blocked", "已停止 — 由你控制",
+            "br_stop", "停止",
+            "br_resume", "交还控制",
+            "br_allow_agent", "允许代理",
+            "br_empty_hint", "在上方输入网址，或让代理打开页面。",
+            "br_exit_fs", "退出全屏",
+            "br_untitled", "新标签页"
         });
     }
 

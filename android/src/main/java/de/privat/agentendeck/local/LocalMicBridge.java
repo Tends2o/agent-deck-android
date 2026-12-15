@@ -3,12 +3,13 @@ package de.privat.agentendeck.local;
 import android.media.AudioRecord;
 import android.media.audiofx.AcousticEchoCanceler;
 import android.media.audiofx.NoiseSuppressor;
+import android.os.SystemClock;
 import java.io.OutputStream;
 import java.net.InetAddress;
 import java.net.InetSocketAddress;
 import java.net.ServerSocket;
 import java.net.Socket;
-import java.util.Iterator;
+import java.net.SocketTimeoutException;
 import java.util.concurrent.CopyOnWriteArrayList;
 
 final class LocalMicBridge {
@@ -71,7 +72,7 @@ final class LocalMicBridge {
 
     synchronized boolean ensureStarted() {
         if (this.running) {
-            this.startedAt = System.currentTimeMillis();
+            this.startedAt = SystemClock.elapsedRealtime();
             return true;
         }
         if (isPortOpen()) {
@@ -81,9 +82,10 @@ final class LocalMicBridge {
             this.serverSocket = new ServerSocket();
             this.serverSocket.setReuseAddress(true);
             this.serverSocket.bind(new InetSocketAddress(InetAddress.getByName("127.0.0.1"), PORT), 8);
+            this.serverSocket.setSoTimeout(1000);
             this.running = true;
             this.hadClient = false;
-            this.startedAt = System.currentTimeMillis();
+            this.startedAt = SystemClock.elapsedRealtime();
             this.lastDisconnectAt = 0L;
             this.acceptThread = new Thread(new Runnable() {
                 @Override
@@ -92,13 +94,6 @@ final class LocalMicBridge {
                 }
             }, "DeckMicAccept");
             this.acceptThread.start();
-            this.captureThread = new Thread(new Runnable() {
-                @Override
-                public final void run() {
-                    LocalMicBridge.this.captureLoop();
-                }
-            }, "DeckMicCapture");
-            this.captureThread.start();
             return true;
         } catch (Throwable th) {
             closeSocketQuietly();
@@ -106,7 +101,20 @@ final class LocalMicBridge {
         }
     }
 
+    private synchronized void ensureCaptureStarted() {
+        if (!this.running) return;
+        if (this.captureThread != null && this.captureThread.isAlive()) return;
+        this.captureThread = new Thread(new Runnable() {
+            @Override
+            public final void run() {
+                LocalMicBridge.this.captureLoop();
+            }
+        }, "DeckMicCapture");
+        this.captureThread.start();
+    }
+
     synchronized void stop() {
+        boolean shouldNotify = this.hadClient;
         this.running = false;
         closeSocketQuietly();
         for (Client client : this.clients) {
@@ -125,7 +133,10 @@ final class LocalMicBridge {
             this.captureThread = null;
         }
         cleanupAudio();
-        notifyState(false, 0);
+        this.hadClient = false;
+        if (shouldNotify) {
+            notifyState(false, 0);
+        }
     }
 
     private void closeSocketQuietly() {
@@ -148,19 +159,32 @@ final class LocalMicBridge {
         while (this.running) {
             try {
                 ServerSocket serverSocket = this.serverSocket;
-                if (serverSocket != null && !serverSocket.isClosed()) {
-                    Socket socketAccept = serverSocket.accept();
+                if (serverSocket == null || serverSocket.isClosed()) {
+                    return;
+                }
+                Socket socketAccept;
+                try {
+                    socketAccept = serverSocket.accept();
+                } catch (SocketTimeoutException timeout) {
+                    if (!this.hadClient && SystemClock.elapsedRealtime() - this.startedAt >= 8000L) {
+                        stop();
+                        return;
+                    }
+                    continue;
+                }
+                try {
+                    socketAccept.setTcpNoDelay(true);
+                    this.clients.add(new Client(socketAccept, socketAccept.getOutputStream()));
+                    this.hadClient = true;
+                    this.lastDisconnectAt = 0L;
+                    ensureCaptureStarted();
+                    notifyState(true, 1);
+                } catch (Throwable th) {
                     try {
-                        socketAccept.setTcpNoDelay(true);
-                        this.clients.add(new Client(socketAccept, socketAccept.getOutputStream()));
-                        this.hadClient = true;
-                        this.lastDisconnectAt = 0L;
-                        notifyState(true, 1);
-                    } catch (Throwable th) {
                         socketAccept.close();
+                    } catch (Throwable ignored) {
                     }
                 }
-                return;
             } catch (Throwable th2) {
                 return;
             }
@@ -242,7 +266,7 @@ final class LocalMicBridge {
             }
             long j = 0;
             while (this.running) {
-                long jCurrentTimeMillis = System.currentTimeMillis();
+                long jCurrentTimeMillis = SystemClock.elapsedRealtime();
                 if (this.clients.isEmpty()) {
                     if (this.hadClient) {
                         if (this.lastDisconnectAt == 0) {
@@ -294,7 +318,7 @@ final class LocalMicBridge {
                                 } catch (Throwable th2) {
                                 }
                                 if (this.clients.isEmpty()) {
-                                    this.lastDisconnectAt = System.currentTimeMillis();
+                                    this.lastDisconnectAt = SystemClock.elapsedRealtime();
                                 }
                             }
                         }

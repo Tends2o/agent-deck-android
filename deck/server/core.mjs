@@ -9,6 +9,7 @@ export const HOME = os.homedir();
 export const PREFIX = process.env.PREFIX || '/data/data/app.agdeck/files/usr';
 export const TMP_ROOT = process.env.TMPDIR || path.join(PREFIX, 'tmp');
 export const TMUX_BIN = fs.existsSync(path.join(PREFIX, 'bin', 'tmux')) ? path.join(PREFIX, 'bin', 'tmux') : '/usr/bin/tmux';
+export const TMUX_SOCKET = process.env.DECK_TMUX_SOCKET || 'agentendeck';
 export const ENV_BIN = fs.existsSync(path.join(PREFIX, 'bin', 'env')) ? path.join(PREFIX, 'bin', 'env') : '/usr/bin/env';
 const GROK_WRAPPER = fileURLToPath(new URL('./grok-wrapper.sh', import.meta.url));
 
@@ -32,6 +33,8 @@ export const AGENTS = Object.freeze({
     ]),
     color: '#3B82F6',
     tagline: 'Google Antigravity CLI',
+    interrupt: 'escape',
+    queue: 'deck',
     commands: ['/help','/model','/effort','/permissions','/plan','/context','/usage','/credits','/resume','/rewind','/fork','/diff','/mcp','/skills','/agents','/btw','/goal','/compact','/config']
   },
   claude: {
@@ -46,6 +49,8 @@ export const AGENTS = Object.freeze({
     ]),
     color: '#FB923C',
     tagline: 'Anthropic Claude Code',
+    interrupt: 'escape',
+    queue: 'native',
     commands: ['/help','/model','/effort','/permissions','/plan','/context','/cost','/usage','/compact','/resume','/rewind','/tasks','/agents','/mcp','/plugin','/skills','/diff','/review','/btw','/config']
   },
   codex: {
@@ -60,6 +65,8 @@ export const AGENTS = Object.freeze({
     ]),
     color: '#14B8A6',
     tagline: 'OpenAI Codex CLI',
+    interrupt: 'escape',
+    queue: 'deck',
     commands: ['/help','/model','/permissions','/plan','/status','/compact','/resume','/fork','/review','/diff','/mention','/mcp','/skills','/new','/rename']
   },
   grok: {
@@ -75,6 +82,8 @@ export const AGENTS = Object.freeze({
     ]),
     color: '#F43F5E',
     tagline: 'xAI Grok Build TUI',
+    interrupt: 'escape',
+    queue: 'deck',
     commands: ['/new','/resume','/models','/plan','/context','/compact','/fork','/rewind','/always-approve','/memory','/skills','/mcps','/plugins','/goal','/workflow','/btw','/export','/doctor']
   },
   opencode: {
@@ -89,6 +98,8 @@ export const AGENTS = Object.freeze({
     ]),
     color: '#A78BFA',
     tagline: 'OpenCode Coding Harness',
+    interrupt: 'escape',
+    queue: 'deck',
     commands: ['/help','/models','/connect','/agents','/sessions','/new','/compact','/undo','/redo','/diff','/init','/share','/themes']
   },
   hermes: {
@@ -103,6 +114,8 @@ export const AGENTS = Object.freeze({
     ]),
     color: '#F59E0B',
     tagline: 'Nous Research Hermes Agent',
+    interrupt: 'escape',
+    queue: 'deck',
     commands: ['/help','/model','/provider','/skills','/memory','/tools','/new','/resume','/compact','/status','/cron','/mcp','/doctor','/setup']
   },
   shell: {
@@ -113,8 +126,24 @@ export const AGENTS = Object.freeze({
     executable: path.join(PREFIX, 'bin', 'bash'),
     color: '#A3E635',
     tagline: 'Linux-Terminal (bash)',
+    interrupt: 'ctrl-c',
+    queue: 'deck',
     commands: []
-  }
+  },
+  ...(process.env.DECK_TEST_AGENTS === '1' ? {
+    fake: {
+      name: 'Fake Agent',
+      alias: 'fk',
+      short: 'FK',
+      index: '99',
+      executable: process.execPath,
+      color: '#22D3EE',
+      tagline: 'Deterministic Test Agent',
+      interrupt: 'escape',
+      queue: 'deck',
+      commands: ['/help', '/model', '/clear']
+    }
+  } : {})
 });
 
 export function defaultRoots() {
@@ -154,6 +183,7 @@ export function authOK(header, token) {
 }
 
 export function boundedNumber(n, min, max, fallback) {
+  if (n === null || n === undefined || n === '') return fallback;
   n = Number(n);
   return Number.isFinite(n) ? Math.max(min, Math.min(max, Math.floor(n))) : fallback;
 }
@@ -209,7 +239,8 @@ export function agentArgs(agent, opts = {}) {
     if (opts.nativeId) args.push('--resume', opts.nativeId);
     else if (opts.sessionId) args.push('--session-id', opts.sessionId);
     if (effectiveMode === 'local' || effectiveMode === 'auto') args.push('--dangerously-skip-permissions');
-    else if (effectiveMode !== 'manual') args.push('--permission-mode', effectiveMode === 'edit' ? 'acceptEdits' : 'plan');
+    else if (effectiveMode === 'manual') args.push('--permission-mode', 'manual');
+    else args.push('--permission-mode', effectiveMode === 'edit' ? 'acceptEdits' : 'plan');
     if (effort) args.push('--effort', effort);
   } else if (agent === 'codex') {
     if (opts.nativeId) args.push('resume', opts.nativeId);
@@ -232,6 +263,10 @@ export function agentArgs(agent, opts = {}) {
     if (opts.nativeId) args.push('--resume', opts.nativeId);
     if (effectiveMode === 'local' || effectiveMode === 'auto') args.push('--yolo');
     if (effort) args.push('--reasoning', effort);
+  } else if (agent === 'fake') {
+    const script = fileURLToPath(new URL('../tests/tools/fake-agent.mjs', import.meta.url));
+    args.push(script, '--session-id', String(opts.nativeId || opts.sessionId || 'fake-session'));
+    if (effectiveMode) args.push('--mode', effectiveMode);
   }
   if (model) args.push('--model', model);
   return args;
@@ -256,16 +291,18 @@ export function safePath(input, roots = defaultRoots(), { allowMissing = false }
   return resolved;
 }
 
+export const PUBLIC_SESSION_KEYS = Object.freeze([
+  'id', 'agent', 'cwd', 'title', 'titleCustom', 'created', 'updated', 'tmux', 'target', 'socket',
+  'state', 'pinned', 'archived', 'cols', 'rows', 'mode', 'nativeId', 'baselineIds',
+  'worktree', 'worktreeError', 'imported', 'liveState', 'liveStatus', 'liveDetail', 'liveSince'
+]);
+
 export function publicSession(s) {
-  const {
-    bridge, cmdBridge, tmuxQueue, infoRefreshing, clients, scanPending, lastScan,
-    nativeCache, lastScreen, infoCache, bridgeIdleTimer, modeTail,
-    scrollSyncTimer, scrollSyncMaxTimer, scrollSyncBusy, scrollDesyncPending,
-    forceScrollSync, lastSyncedHistory, lastSyncedLastHistLine, outputSeq,
-    lastInputAt, lastOutput, lastViewedAt, lastRealSubmitAt, lastUiCommandAt,
-    suppressOutputUntil, inputBuf,
-    ...data
-  } = s;
+  if (!s || typeof s !== 'object') return {};
+  const data = {};
+  for (const k of PUBLIC_SESSION_KEYS) {
+    if (s[k] !== undefined) data[k] = s[k];
+  }
   return data;
 }
 
@@ -348,7 +385,13 @@ export function hasScrollDesync(chunk, rows = 0) {
   return false;
 }
 
+let procHook = null;
+export function setProcHook(fn) {
+  procHook = typeof fn === 'function' ? fn : null;
+}
+
 export function run(cmd, args, opts = {}) {
+  procHook?.(cmd, args);
   return execFileSync(cmd, args, {
     timeout: 12000,
     maxBuffer: 8 * 1024 * 1024,
@@ -356,6 +399,18 @@ export function run(cmd, args, opts = {}) {
     stdio: ['ignore', 'pipe', 'pipe'],
     ...opts
   });
+}
+
+export function runAsync(cmd, args, opts = {}) {
+  procHook?.(cmd, args);
+  return new Promise((resolve, reject) =>
+    execFile(cmd, args, {
+      timeout: 12000,
+      maxBuffer: 8 * 1024 * 1024,
+      encoding: 'utf8',
+      ...opts
+    }, (e, out) => (e ? reject(e) : resolve(out)))
+  );
 }
 
 // termux-exec über LD_PRELOAD, ohne glibc-Programme (Claude Code, Antigravity) abstürzen zu lassen:
@@ -393,17 +448,19 @@ export function sanitizedEnv() {
 
 const TMUX_CONF_PATH = new URL('./tmux.conf', import.meta.url).pathname;
 
-export const tmuxSocketArgs = (s, { withConfig = true } = {}) => s.socket === 'default'
+export const tmuxSocketArgs = (s, { withConfig = true } = {}) => s?.socket === 'default'
   ? []
-  : withConfig ? ['-L', 'agentendeck', '-f', TMUX_CONF_PATH] : ['-L', 'agentendeck'];
+  : withConfig ? ['-L', TMUX_SOCKET, '-f', TMUX_CONF_PATH] : ['-L', TMUX_SOCKET];
 
 export function tmux(s, args) {
   return run(TMUX_BIN, [...tmuxSocketArgs(s), ...args], { env: sanitizedEnv() });
 }
 
 export function tmuxAsync(s, args) {
+  const fullArgs = [...tmuxSocketArgs(s), ...args];
+  procHook?.(TMUX_BIN, fullArgs);
   return new Promise((resolve, reject) =>
-    execFile(TMUX_BIN, [...tmuxSocketArgs(s), ...args], {
+    execFile(TMUX_BIN, fullArgs, {
       timeout: 5000,
       maxBuffer: 2 * 1024 * 1024,
       encoding: 'utf8',

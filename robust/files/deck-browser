@@ -1,0 +1,6 @@
+#!/data/data/app.agdeck/files/usr/bin/bash
+# agdeck-robust: deck-browser v1
+# CLI-Wrapper für die native Android-WebView-Steuerung von Agent Deck.
+P=/data/data/app.agdeck/files/usr
+export PREFIX="${PREFIX:-$P}"
+exec "$PREFIX/bin/node" "$PREFIX/opt/agent-deck/server/deck-browser-cli.mjs" "$@"

@@ -19,18 +19,24 @@ import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
 import android.os.Environment;
+import android.os.Handler;
+import android.os.Looper;
+import android.os.SystemClock;
 import android.os.VibrationEffect;
 import android.os.Vibrator;
 import android.os.VibratorManager;
 import android.provider.Settings;
 import android.speech.RecognitionListener;
+import android.speech.RecognizerIntent;
 import android.speech.SpeechRecognizer;
 import android.util.Base64;
 import android.view.View;
 import android.view.WindowInsets;
 import android.view.WindowInsetsController;
+import android.webkit.CookieManager;
 import android.webkit.DownloadListener;
 import android.webkit.JavascriptInterface;
+import android.webkit.URLUtil;
 import android.webkit.ValueCallback;
 import android.webkit.WebChromeClient;
 import android.webkit.WebResourceRequest;
@@ -61,7 +67,10 @@ public final class MainActivity extends Activity {
     private static volatile boolean foreground;
     private File captureFile;
     private ValueCallback<Uri[]> chooser;
+    private ValueCallback<Uri[]> browserChooser;
     private LocalMicBridge micBridge;
+    private NativeBrowserView nativeBrowser;
+    private NativeBrowserBridge browserBridge;
     private volatile String pendingSession;
     private SharedPreferences prefs;
     private AudioRecord recorder;
@@ -72,6 +81,21 @@ public final class MainActivity extends Activity {
     private volatile String pendingVoiceMode = "local";
     private volatile String pendingVoiceLang = "auto";
     private volatile String pendingBridgeKey = null;
+    private final Handler mainHandler = new Handler(Looper.getMainLooper());
+    private volatile boolean voiceKeepListening;
+    private volatile boolean voiceCancelling;
+    private volatile boolean voiceSegmentActive;
+    private final StringBuilder voiceAccumulated = new StringBuilder();
+    private String voiceLastPartial = "";
+    private long voiceStartedAt;
+    private long voiceLastSpeechAt;
+    private Runnable voiceRestartTask;
+    private Runnable voiceStopFallbackTask;
+    private static final long VOICE_SILENCE_AUTO_STOP_MS = 25000L;
+    private static final long VOICE_MAX_DURATION_MS = 300000L;
+    private static final long VOICE_SPEECH_COMPLETE_SILENCE_MS = 6000L;
+    private static final long VOICE_SPEECH_POSSIBLE_SILENCE_MS = 6000L;
+    private static final long VOICE_SPEECH_MIN_LENGTH_MS = 60000L;
     private final ExecutorService io = Executors.newFixedThreadPool(3);
 
     static boolean isForeground() {
@@ -195,6 +219,66 @@ public final class MainActivity extends Activity {
         FrameLayout frameLayout = new FrameLayout(this);
         frameLayout.setBackgroundColor(BG_COLOR);
         frameLayout.addView(this.web, new FrameLayout.LayoutParams(-1, -1));
+        this.nativeBrowser = new NativeBrowserView(this, new NativeBrowserView.Host() {
+            @Override
+            public Activity activity() {
+                return MainActivity.this;
+            }
+
+            @Override
+            public void onStatusChanged(JSONObject status) {
+                if (status != null) {
+                    js("window.deckNativeBrowserEvent&&window.deckNativeBrowserEvent(" + status.toString() + ")");
+                    if (MainActivity.this.browserBridge != null) {
+                        MainActivity.this.browserBridge.pushStatusToServer(MainActivity.this.url(), MainActivity.this.token(), status);
+                    }
+                }
+            }
+
+            @Override
+            public void onFullscreenChanged(boolean fullscreen) {
+                js("window.deckNativeBrowserFullscreen&&window.deckNativeBrowserFullscreen(" + fullscreen + ")");
+            }
+
+            @Override
+            public void onOpenExternalUrl(String url) {
+                MainActivity.this.open(url);
+            }
+
+            @Override
+            public void onRequestFileChooser(ValueCallback<Uri[]> callback) {
+                if (MainActivity.this.browserChooser != null) {
+                    MainActivity.this.browserChooser.onReceiveValue(null);
+                }
+                MainActivity.this.browserChooser = callback;
+                Intent intent = new Intent("android.intent.action.OPEN_DOCUMENT");
+                intent.addCategory("android.intent.category.OPENABLE");
+                intent.setType("*/*");
+                intent.putExtra("android.intent.extra.ALLOW_MULTIPLE", true);
+                try {
+                    MainActivity.this.startActivityForResult(intent, 32);
+                } catch (Exception e) {
+                    if (MainActivity.this.browserChooser != null) {
+                        MainActivity.this.browserChooser.onReceiveValue(null);
+                        MainActivity.this.browserChooser = null;
+                    }
+                    MainActivity.this.toast(DeckStrings.t(MainActivity.this, "no_file_picker"));
+                }
+            }
+
+            @Override
+            public void onDownloadRequested(String dlUrl, String userAgent, String contentDisposition, String mimeType) {
+                MainActivity.this.enqueueExternalDownload(dlUrl, userAgent, contentDisposition, mimeType);
+            }
+
+            @Override
+            public void onHaptic() {
+                new Native().haptic();
+            }
+        });
+        frameLayout.addView(this.nativeBrowser, new FrameLayout.LayoutParams(-1, -1));
+        this.browserBridge = new NativeBrowserBridge(this, this.nativeBrowser);
+        this.browserBridge.start();
         setContentView(frameLayout);
         try {
             if (Build.VERSION.SDK_INT >= 30) {
@@ -740,23 +824,35 @@ public final class MainActivity extends Activity {
         }
 
         @JavascriptInterface
+        public boolean supportsContinuousVoice() {
+            return true;
+        }
+
+        @JavascriptInterface
         public void stopRecording() {
-            MainActivity.this.recording = false;
+            MainActivity.this.voiceKeepListening = false;
+            if (MainActivity.this.recorder != null) {
+                MainActivity.this.recording = false;
+            }
             MainActivity.this.runOnUiThread(new Runnable() {
                 @Override
                 public final void run() {
-                    Native.this.m51xa420f98a();
+                    MainActivity.this.stopLocalSpeechOnUi();
                 }
             });
         }
 
-        /* synthetic */ void m51xa420f98a() {
-            if (MainActivity.this.speechRecognizer != null) {
-                try {
-                    MainActivity.this.speechRecognizer.stopListening();
-                } catch (Exception e) {
+        @JavascriptInterface
+        public void cancelRecording() {
+            MainActivity.this.voiceKeepListening = false;
+            MainActivity.this.voiceCancelling = true;
+            MainActivity.this.recording = false;
+            MainActivity.this.runOnUiThread(new Runnable() {
+                @Override
+                public final void run() {
+                    MainActivity.this.cancelLocalSpeechOnUi();
                 }
-            }
+            });
         }
 
         @JavascriptInterface
@@ -767,8 +863,63 @@ public final class MainActivity extends Activity {
         @JavascriptInterface
         public void setLanguage(final String lang) {
             DeckStrings.setLang(MainActivity.this, lang);
+            MainActivity.this.runOnUiThread(() -> {
+                if (MainActivity.this.nativeBrowser != null) {
+                    MainActivity.this.nativeBrowser.applyLanguage();
+                }
+            });
             MainActivity.this.sendServiceAction(".service_refresh_notify");
             DeckWidget.request(MainActivity.this);
+        }
+
+        @JavascriptInterface
+        public void browserSetBounds(final boolean visible, final float cssLeft, final float cssTop,
+                                     final float cssWidth, final float cssHeight,
+                                     final float winWidth, final float winHeight) {
+            MainActivity.this.runOnUiThread(() -> {
+                if (MainActivity.this.nativeBrowser == null || MainActivity.this.web == null) return;
+                int vw = MainActivity.this.web.getWidth();
+                int vh = MainActivity.this.web.getHeight();
+                if (!visible || vw <= 0 || vh <= 0 || cssWidth <= 0 || cssHeight <= 0) {
+                    MainActivity.this.nativeBrowser.setDockedBounds(false, 0, 0, 0, 0);
+                    return;
+                }
+                float sx = vw / Math.max(1f, winWidth);
+                float sy = vh / Math.max(1f, winHeight);
+                int left = Math.max(0, Math.round(cssLeft * sx));
+                int top = Math.max(0, Math.round(cssTop * sy));
+                int right = Math.max(0, Math.round(vw - (cssLeft + cssWidth) * sx));
+                int bottom = Math.max(0, Math.round(vh - (cssTop + cssHeight) * sy));
+                MainActivity.this.nativeBrowser.setDockedBounds(true, left, top, right, bottom);
+            });
+        }
+
+        @JavascriptInterface
+        public String browserStatus() {
+            return MainActivity.this.nativeBrowser != null
+                    ? MainActivity.this.nativeBrowser.getStatus().toString()
+                    : "{}";
+        }
+
+        @JavascriptInterface
+        public void browserOpenUrl(final String url) {
+            if (MainActivity.this.nativeBrowser != null) {
+                MainActivity.this.nativeBrowser.loadUrlFromUiHost(url);
+            }
+        }
+
+        @JavascriptInterface
+        public void browserStop() {
+            if (MainActivity.this.nativeBrowser != null) {
+                MainActivity.this.nativeBrowser.emergencyStop();
+            }
+        }
+
+        @JavascriptInterface
+        public void browserResume() {
+            if (MainActivity.this.nativeBrowser != null) {
+                MainActivity.this.nativeBrowser.resumeFromUser();
+            }
         }
 
         @JavascriptInterface
@@ -848,6 +999,9 @@ public final class MainActivity extends Activity {
             if (this.web != null) {
                 this.web.setBackgroundColor(bg);
             }
+            if (this.nativeBrowser != null) {
+                this.nativeBrowser.applyTheme(mode);
+            }
             View decor = getWindow().getDecorView();
             if (Build.VERSION.SDK_INT >= 30) {
                 WindowInsetsController ctrl = decor.getWindowInsetsController();
@@ -866,11 +1020,140 @@ public final class MainActivity extends Activity {
     }
 
     public void beginVoice() {
+        this.voiceCancelling = false;
         if ("cloud".equals(this.pendingVoiceMode) || "openrouter".equals(this.pendingVoiceMode)) {
             recordCloud();
         } else {
             startLocalSpeechRecognizer();
         }
+    }
+
+    private static String joinVoiceText(String base, String add) {
+        String a = base == null ? "" : base.trim();
+        String b = add == null ? "" : add.trim();
+        if (a.isEmpty()) return b;
+        if (b.isEmpty()) return a;
+        if (b.matches("^[.,!?;:)\\]}].*")) return a + b;
+        return a + " " + b;
+    }
+
+    private void appendVoiceAccumulated(String segment) {
+        String clean = segment == null ? "" : segment.trim();
+        if (clean.isEmpty()) return;
+        String joined = joinVoiceText(this.voiceAccumulated.toString(), clean);
+        this.voiceAccumulated.setLength(0);
+        this.voiceAccumulated.append(joined);
+    }
+
+    private void clearVoiceTimers() {
+        if (this.voiceRestartTask != null) {
+            this.mainHandler.removeCallbacks(this.voiceRestartTask);
+            this.voiceRestartTask = null;
+        }
+        if (this.voiceStopFallbackTask != null) {
+            this.mainHandler.removeCallbacks(this.voiceStopFallbackTask);
+            this.voiceStopFallbackTask = null;
+        }
+    }
+
+    private void destroySpeechRecognizerQuietly() {
+        if (this.speechRecognizer != null) {
+            try {
+                this.speechRecognizer.destroy();
+            } catch (Exception ignored) {
+            }
+            this.speechRecognizer = null;
+        }
+    }
+
+    private void finishLocalVoice(boolean commitText, String errorMsg) {
+        clearVoiceTimers();
+        this.voiceKeepListening = false;
+        this.voiceSegmentActive = false;
+        this.recording = false;
+        String combined = joinVoiceText(this.voiceAccumulated.toString(), this.voiceLastPartial);
+        this.voiceAccumulated.setLength(0);
+        this.voiceLastPartial = "";
+        destroySpeechRecognizerQuietly();
+        boolean cancelled = this.voiceCancelling || !commitText;
+        this.voiceCancelling = false;
+        if (cancelled) {
+            voice("idle", "");
+        } else if (!combined.isEmpty()) {
+            voice("text", combined);
+        } else if (errorMsg != null && !errorMsg.isEmpty()) {
+            voice("error", errorMsg);
+        } else {
+            voice("error", DeckStrings.t(this, "no_speech_detected"));
+        }
+    }
+
+    private void scheduleNextSpeechSegment(long delayMs) {
+        clearVoiceTimers();
+        if (!this.voiceKeepListening || this.voiceCancelling || !foreground) {
+            return;
+        }
+        this.voiceRestartTask = () -> {
+            this.voiceRestartTask = null;
+            if (this.voiceKeepListening && !this.voiceCancelling && foreground) {
+                startLocalSpeechSegment();
+            }
+        };
+        this.mainHandler.postDelayed(this.voiceRestartTask, delayMs);
+    }
+
+    private Intent buildSpeechIntent() {
+        Intent intent = new Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH);
+        intent.putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM);
+        intent.putExtra(RecognizerIntent.EXTRA_LANGUAGE, DeckStrings.bcp47(this, this.pendingVoiceLang));
+        intent.putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, true);
+        intent.putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 1);
+        intent.putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_COMPLETE_SILENCE_LENGTH_MILLIS, VOICE_SPEECH_COMPLETE_SILENCE_MS);
+        intent.putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_POSSIBLY_COMPLETE_SILENCE_LENGTH_MILLIS, VOICE_SPEECH_POSSIBLE_SILENCE_MS);
+        intent.putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_MINIMUM_LENGTH_MILLIS, VOICE_SPEECH_MIN_LENGTH_MS);
+        return intent;
+    }
+
+    void stopLocalSpeechOnUi() {
+        if (this.recorder != null) {
+            return;
+        }
+        if (this.voiceRestartTask != null) {
+            this.mainHandler.removeCallbacks(this.voiceRestartTask);
+            this.voiceRestartTask = null;
+        }
+        if (this.speechRecognizer != null && this.voiceSegmentActive) {
+            voice("transcribing", "");
+            try {
+                this.speechRecognizer.stopListening();
+            } catch (Exception ignored) {
+                finishLocalVoice(true, null);
+                return;
+            }
+            if (this.voiceStopFallbackTask != null) {
+                this.mainHandler.removeCallbacks(this.voiceStopFallbackTask);
+            }
+            this.voiceStopFallbackTask = () -> {
+                this.voiceStopFallbackTask = null;
+                if (this.recording || this.voiceSegmentActive || this.voiceAccumulated.length() > 0 || !this.voiceLastPartial.isEmpty()) {
+                    finishLocalVoice(true, null);
+                }
+            };
+            this.mainHandler.postDelayed(this.voiceStopFallbackTask, 1400L);
+        } else if (this.recording || this.voiceAccumulated.length() > 0 || !this.voiceLastPartial.isEmpty()) {
+            finishLocalVoice(true, null);
+        }
+    }
+
+    void cancelLocalSpeechOnUi() {
+        clearVoiceTimers();
+        if (this.speechRecognizer != null) {
+            try {
+                this.speechRecognizer.cancel();
+            } catch (Exception ignored) {
+            }
+        }
+        finishLocalVoice(false, null);
     }
 
     private void startLocalSpeechRecognizer() {
@@ -881,82 +1164,155 @@ public final class MainActivity extends Activity {
             voice("error", DeckStrings.t(this, "no_speech_avail"));
             return;
         }
+        clearVoiceTimers();
+        this.voiceAccumulated.setLength(0);
+        this.voiceLastPartial = "";
+        this.voiceCancelling = false;
+        this.voiceKeepListening = true;
+        long now = SystemClock.elapsedRealtime();
+        this.voiceStartedAt = now;
+        this.voiceLastSpeechAt = now;
+        this.recording = true;
+        voice("recording", "");
+        startLocalSpeechSegment();
+    }
+
+    private void startLocalSpeechSegment() {
         try {
-            if (this.speechRecognizer != null) {
-                this.speechRecognizer.destroy();
-                this.speechRecognizer = null;
+            if (this.speechRecognizer == null) {
+                this.speechRecognizer = SpeechRecognizer.createSpeechRecognizer(this);
+                this.speechRecognizer.setRecognitionListener(new RecognitionListener() {
+                    @Override
+                    public void onReadyForSpeech(Bundle bundle) {
+                        MainActivity.this.voiceSegmentActive = true;
+                    }
+
+                    @Override
+                    public void onBeginningOfSpeech() {
+                        MainActivity.this.voiceLastSpeechAt = SystemClock.elapsedRealtime();
+                    }
+
+                    @Override
+                    public void onRmsChanged(float f) {
+                        if (MainActivity.this.recording) {
+                            MainActivity.this.voice("level", String.valueOf(Math.max(1, Math.min(12, (int) ((f + 2.0f) * 1.1f)))));
+                        }
+                    }
+
+                    @Override
+                    public void onBufferReceived(byte[] bArr) {
+                    }
+
+                    @Override
+                    public void onEndOfSpeech() {
+                        if (!MainActivity.this.voiceKeepListening && !MainActivity.this.voiceCancelling) {
+                            MainActivity.this.voice("transcribing", "");
+                        }
+                    }
+
+                    @Override
+                    public void onError(int code) {
+                        MainActivity.this.voiceSegmentActive = false;
+                        if (MainActivity.this.voiceCancelling) {
+                            MainActivity.this.finishLocalVoice(false, null);
+                            return;
+                        }
+                        if (!MainActivity.this.voiceLastPartial.isEmpty()
+                                && (code == SpeechRecognizer.ERROR_SPEECH_TIMEOUT
+                                    || code == SpeechRecognizer.ERROR_NO_MATCH
+                                    || !MainActivity.this.voiceKeepListening)) {
+                            MainActivity.this.appendVoiceAccumulated(MainActivity.this.voiceLastPartial);
+                            MainActivity.this.voiceLastPartial = "";
+                        }
+                        long now = SystemClock.elapsedRealtime();
+                        if (MainActivity.this.voiceKeepListening) {
+                            boolean recoverable = code == SpeechRecognizer.ERROR_SPEECH_TIMEOUT
+                                    || code == SpeechRecognizer.ERROR_NO_MATCH
+                                    || code == SpeechRecognizer.ERROR_RECOGNIZER_BUSY;
+                            if (recoverable) {
+                                boolean timedOut = (now - MainActivity.this.voiceStartedAt >= VOICE_MAX_DURATION_MS)
+                                        || (now - MainActivity.this.voiceLastSpeechAt >= VOICE_SILENCE_AUTO_STOP_MS);
+                                if (timedOut) {
+                                    MainActivity.this.finishLocalVoice(true, DeckStrings.t(MainActivity.this, "no_speech_detected"));
+                                    return;
+                                }
+                                if (code == SpeechRecognizer.ERROR_RECOGNIZER_BUSY) {
+                                    MainActivity.this.destroySpeechRecognizerQuietly();
+                                }
+                                if (MainActivity.this.voiceAccumulated.length() > 0) {
+                                    MainActivity.this.voice("partial", MainActivity.this.voiceAccumulated.toString());
+                                }
+                                MainActivity.this.scheduleNextSpeechSegment(code == SpeechRecognizer.ERROR_RECOGNIZER_BUSY ? 350L : 160L);
+                                return;
+                            }
+                            if (MainActivity.this.voiceAccumulated.length() > 0) {
+                                MainActivity.this.finishLocalVoice(true, null);
+                            } else {
+                                MainActivity.this.finishLocalVoice(true, DeckStrings.t(MainActivity.this, "speech_err_code", code));
+                            }
+                            return;
+                        }
+                        String msg = (code == SpeechRecognizer.ERROR_NO_MATCH || code == SpeechRecognizer.ERROR_SPEECH_TIMEOUT)
+                                ? DeckStrings.t(MainActivity.this, "no_speech_detected")
+                                : DeckStrings.t(MainActivity.this, "speech_err_code", code);
+                        MainActivity.this.finishLocalVoice(true, msg);
+                    }
+
+                    @Override
+                    public void onResults(Bundle bundle) {
+                        MainActivity.this.voiceSegmentActive = false;
+                        ArrayList<String> list = bundle != null ? bundle.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION) : null;
+                        String seg = (list == null || list.isEmpty()) ? "" : list.get(0);
+                        if (seg != null && !seg.trim().isEmpty()) {
+                            MainActivity.this.appendVoiceAccumulated(seg);
+                            MainActivity.this.voiceLastSpeechAt = SystemClock.elapsedRealtime();
+                        } else if (!MainActivity.this.voiceLastPartial.isEmpty()) {
+                            MainActivity.this.appendVoiceAccumulated(MainActivity.this.voiceLastPartial);
+                        }
+                        MainActivity.this.voiceLastPartial = "";
+                        if (MainActivity.this.voiceCancelling) {
+                            MainActivity.this.finishLocalVoice(false, null);
+                            return;
+                        }
+                        long now = SystemClock.elapsedRealtime();
+                        if (MainActivity.this.voiceKeepListening && (now - MainActivity.this.voiceStartedAt < VOICE_MAX_DURATION_MS)) {
+                            if (MainActivity.this.voiceAccumulated.length() > 0) {
+                                MainActivity.this.voice("partial", MainActivity.this.voiceAccumulated.toString());
+                            }
+                            MainActivity.this.scheduleNextSpeechSegment(120L);
+                            return;
+                        }
+                        MainActivity.this.finishLocalVoice(true, null);
+                    }
+
+                    @Override
+                    public void onPartialResults(Bundle bundle) {
+                        if (MainActivity.this.voiceCancelling) {
+                            return;
+                        }
+                        ArrayList<String> list = bundle != null ? bundle.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION) : null;
+                        if (list == null || list.isEmpty() || list.get(0) == null || list.get(0).trim().isEmpty()) {
+                            return;
+                        }
+                        MainActivity.this.voiceLastSpeechAt = SystemClock.elapsedRealtime();
+                        MainActivity.this.voiceLastPartial = list.get(0);
+                        MainActivity.this.voice("partial", joinVoiceText(MainActivity.this.voiceAccumulated.toString(), MainActivity.this.voiceLastPartial));
+                    }
+
+                    @Override
+                    public void onEvent(int i, Bundle bundle) {
+                    }
+                });
             }
-            this.speechRecognizer = SpeechRecognizer.createSpeechRecognizer(this);
-            this.speechRecognizer.setRecognitionListener(new RecognitionListener() {
-                @Override
-                public void onReadyForSpeech(Bundle bundle) {
-                    MainActivity.this.recording = true;
-                    MainActivity.this.voice("recording", "");
-                }
-
-                @Override
-                public void onBeginningOfSpeech() {
-                }
-
-                @Override
-                public void onRmsChanged(float f) {
-                    if (MainActivity.this.recording) {
-                        MainActivity.this.voice("level", String.valueOf(Math.max(1, Math.min(12, (int) ((f + 2.0f) * 1.1f)))));
-                    }
-                }
-
-                @Override
-                public void onBufferReceived(byte[] bArr) {
-                }
-
-                @Override
-                public void onEndOfSpeech() {
-                    MainActivity.this.recording = false;
-                    MainActivity.this.voice("transcribing", "");
-                }
-
-                @Override
-                public void onError(int i) {
-                    MainActivity.this.recording = false;
-                    MainActivity.this.voice("error", (i == 7 || i == 6) ? DeckStrings.t(MainActivity.this, "no_speech_detected") : DeckStrings.t(MainActivity.this, "speech_err_code", i));
-                }
-
-                @Override
-                public void onResults(Bundle bundle) {
-                    MainActivity.this.recording = false;
-                    ArrayList<String> stringArrayList = bundle != null ? bundle.getStringArrayList("results_recognition") : null;
-                    String str = (stringArrayList == null || stringArrayList.isEmpty()) ? "" : stringArrayList.get(0);
-                    MainActivity mainActivity = MainActivity.this;
-                    String str2 = str.isEmpty() ? "error" : "text";
-                    if (str.isEmpty()) {
-                        str = DeckStrings.t(MainActivity.this, "no_speech_detected");
-                    }
-                    mainActivity.voice(str2, str);
-                }
-
-                @Override
-                public void onPartialResults(Bundle bundle) {
-                    ArrayList<String> stringArrayList = bundle != null ? bundle.getStringArrayList("results_recognition") : null;
-                    if (stringArrayList == null || stringArrayList.isEmpty() || stringArrayList.get(0).isEmpty()) {
-                        return;
-                    }
-                    MainActivity.this.voice("partial", stringArrayList.get(0));
-                }
-
-                @Override
-                public void onEvent(int i, Bundle bundle) {
-                }
-            });
-            Intent intent = new Intent("android.speech.action.RECOGNIZE_SPEECH");
-            intent.putExtra("android.speech.extra.LANGUAGE_MODEL", "free_form");
-            intent.putExtra("android.speech.extra.LANGUAGE", DeckStrings.bcp47(this, this.pendingVoiceLang));
-            intent.putExtra("android.speech.extra.PARTIAL_RESULTS", true);
-            this.recording = true;
-            voice("recording", "");
-            this.speechRecognizer.startListening(intent);
+            this.voiceSegmentActive = true;
+            this.speechRecognizer.startListening(buildSpeechIntent());
         } catch (Exception e) {
-            this.recording = false;
-            voice("error", DeckStrings.t(this, "speech_start_err"));
+            this.voiceSegmentActive = false;
+            if (this.voiceAccumulated.length() > 0) {
+                finishLocalVoice(true, null);
+            } else {
+                finishLocalVoice(true, DeckStrings.t(this, "speech_start_err"));
+            }
         }
     }
 
@@ -990,9 +1346,9 @@ public final class MainActivity extends Activity {
     void recordAndTranscribe() {
         ByteArrayOutputStream pcm = new ByteArrayOutputStream();
         byte[] b = new byte[3200];
-        long start = System.currentTimeMillis();
+        long start = SystemClock.elapsedRealtime();
         try {
-            while (this.recording && System.currentTimeMillis() - start < 180000) {
+            while (this.recording && SystemClock.elapsedRealtime() - start < 180000) {
                 int n = this.recorder.read(b, 0, b.length);
                 if (n < 0) throw new Exception("Mic read error");
                 if (n > 0) {
@@ -1015,6 +1371,11 @@ public final class MainActivity extends Activity {
             } catch (Exception ignored) {
             }
             this.recorder = null;
+        }
+        if (this.voiceCancelling) {
+            this.voiceCancelling = false;
+            voice("idle", "");
+            return;
         }
         if (pcm.size() < 6400) {
             voice("error", DeckStrings.t(this, "rec_too_short"));
@@ -1184,6 +1545,26 @@ public final class MainActivity extends Activity {
             this.chooser.onReceiveValue(uriArr);
             this.chooser = null;
         }
+        if (i == 32 && this.browserChooser != null) {
+            if (i2 == -1 && intent != null) {
+                if (intent.getClipData() != null) {
+                    ClipData clipData = intent.getClipData();
+                    int itemCount = clipData.getItemCount();
+                    uriArr = new Uri[itemCount];
+                    for (int i3 = 0; i3 < itemCount; i3++) {
+                        uriArr[i3] = clipData.getItemAt(i3).getUri();
+                    }
+                } else if (intent.getData() != null) {
+                    uriArr = new Uri[]{intent.getData()};
+                } else {
+                    uriArr = null;
+                }
+            } else {
+                uriArr = null;
+            }
+            this.browserChooser.onReceiveValue(uriArr);
+            this.browserChooser = null;
+        }
         if (i == 31 && i2 == -1 && this.captureFile != null) {
             final File file = this.captureFile;
             this.io.execute(new Runnable() {
@@ -1219,8 +1600,38 @@ public final class MainActivity extends Activity {
         }
     }
 
+    void enqueueExternalDownload(final String dlUrl, final String userAgent, final String contentDisposition, final String mimeType) {
+        if (dlUrl == null || (!dlUrl.startsWith("http://") && !dlUrl.startsWith("https://"))) {
+            open(dlUrl);
+            return;
+        }
+        runOnUiThread(() -> {
+            try {
+                String filename = URLUtil.guessFileName(dlUrl, contentDisposition, mimeType);
+                if (filename == null || filename.isEmpty()) filename = "download";
+                filename = filename.replaceAll("[^\\p{L}\\p{N}._ -]", "_");
+                DownloadManager.Request req = new DownloadManager.Request(Uri.parse(dlUrl));
+                String cookies = CookieManager.getInstance().getCookie(dlUrl);
+                if (cookies != null && !cookies.isEmpty()) req.addRequestHeader("Cookie", cookies);
+                if (userAgent != null && !userAgent.isEmpty()) req.addRequestHeader("User-Agent", userAgent);
+                if (mimeType != null && !mimeType.isEmpty()) req.setMimeType(mimeType);
+                req.setTitle(filename);
+                req.setNotificationVisibility(DownloadManager.Request.VISIBILITY_VISIBLE_NOTIFY_COMPLETED);
+                req.setDestinationInExternalPublicDir(Environment.DIRECTORY_DOWNLOADS, filename);
+                DownloadManager dm = (DownloadManager) getSystemService(Context.DOWNLOAD_SERVICE);
+                if (dm != null) dm.enqueue(req);
+                toast(DeckStrings.t(this, "download_started"));
+            } catch (Exception e) {
+                toast(DeckStrings.t(this, "download_failed"));
+            }
+        });
+    }
+
     @Override
     public void onBackPressed() {
+        if (this.nativeBrowser != null && this.nativeBrowser.handleBackPressed()) {
+            return;
+        }
         this.web.evaluateJavascript("window.deckBack?window.deckBack():false", new ValueCallback() {
             @Override
             public final void onReceiveValue(Object obj) {
@@ -1238,12 +1649,20 @@ public final class MainActivity extends Activity {
     @Override
     protected void onStop() {
         foreground = false;
+        this.voiceKeepListening = false;
+        this.voiceSegmentActive = false;
         this.recording = false;
+        clearVoiceTimers();
+        this.voiceAccumulated.setLength(0);
+        this.voiceLastPartial = "";
         if (this.speechRecognizer != null) {
             try {
                 this.speechRecognizer.cancel();
             } catch (Exception e) {
             }
+        }
+        if (this.nativeBrowser != null) {
+            this.nativeBrowser.onHostStop();
         }
         DeckWidget.request(this);
         super.onStop();
@@ -1252,6 +1671,18 @@ public final class MainActivity extends Activity {
     @Override
     protected void onDestroy() {
         this.recording = false;
+        if (this.browserBridge != null) {
+            this.browserBridge.stop();
+            this.browserBridge = null;
+        }
+        if (this.browserChooser != null) {
+            this.browserChooser.onReceiveValue(null);
+            this.browserChooser = null;
+        }
+        if (this.nativeBrowser != null) {
+            this.nativeBrowser.destroy();
+            this.nativeBrowser = null;
+        }
         if (this.micBridge != null) {
             this.micBridge.stop();
             this.micBridge = null;

@@ -1,0 +1,30 @@
+Ready to code?
+ ❯ 1. Yes, bypass permissions
+   2. Yes, manually approve edits
+   3. No, keep planning
+Esc to cancel
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+

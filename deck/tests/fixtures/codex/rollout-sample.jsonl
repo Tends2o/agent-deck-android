@@ -1,0 +1,20 @@
+{"type":"session_meta","timestamp":"2026-12-06T12:00:00.000Z","payload":{"id":"019a0000-0000-7000-8000-000000000001","cwd":"/workspace/demo","model_provider":"openai","cli_version":"0.171.0"}}
+{"type":"turn_context","timestamp":"2026-12-06T12:00:00.100Z","payload":{"cwd":"/workspace/demo","model":"gpt-5.3-codex","effort":"medium","turn_id":"t1"}}
+{"type":"event_msg","timestamp":"2026-12-06T12:00:00.150Z","payload":{"type":"task_started","turn_id":"t1"}}
+{"type":"response_item","timestamp":"2026-12-06T12:00:00.200Z","payload":{"type":"message","role":"developer","content":[{"type":"input_text","text":"<permissions instructions>Filesystem sandboxing</permissions instructions>"}]}}
+{"type":"response_item","timestamp":"2026-12-06T12:00:00.250Z","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"<environment_context>\n  <cwd>/workspace/demo</cwd>\n</environment_context>\nBitte pruefe die Tests und patche app.js\n\n[Anhänge]\n- /workspace/demo/screen.png (120×80)"}]}}
+{"type":"event_msg","timestamp":"2026-12-06T12:00:00.260Z","payload":{"type":"user_message","message":"Bitte pruefe die Tests und patche app.js"}}
+{"type":"response_item","timestamp":"2026-12-06T12:00:00.500Z","payload":{"type":"reasoning","summary":[{"type":"summary_text","text":"Analysiere Tests vor dem Patch."}],"content":null}}
+{"type":"event_msg","timestamp":"2026-12-06T12:00:00.510Z","payload":{"type":"agent_reasoning","text":"Analysiere Tests vor dem Patch."}}
+{"type":"response_item","timestamp":"2026-12-06T12:00:00.700Z","payload":{"type":"function_call","name":"exec_command","arguments":"{\"cmd\":\"npm test\"}","call_id":"call_sh1"}}
+{"type":"response_item","timestamp":"2026-12-06T12:00:01.120Z","payload":{"type":"function_call_output","call_id":"call_sh1","output":"Chunk ID: c1\nWall time: 0.42 seconds\nProcess exited with code 0\nOutput:\nAll 12 tests passed\n"}}
+{"type":"response_item","timestamp":"2026-12-06T12:00:01.300Z","payload":{"type":"custom_tool_call","status":"completed","call_id":"call_patch1","name":"apply_patch","input":"*** Begin Patch\n*** Update File: /workspace/demo/src/app.js\n@@ -1,3 +1,3 @@\n line1\n-oldVal()\n+newVal()\n line3\n*** End Patch"}}
+{"type":"response_item","timestamp":"2026-12-06T12:00:01.400Z","payload":{"type":"custom_tool_call_output","call_id":"call_patch1","output":"{\"output\":\"Success. Updated the following files:\\nM src/app.js\\n\",\"metadata\":{\"exit_code\":0,\"duration_seconds\":0.1}}"}}
+{"type":"response_item","timestamp":"2026-12-06T12:00:01.550Z","payload":{"type":"message","role":"assistant","content":[{"type":"output_text","text":"Die Aenderung in src/app.js ist erledigt."}]}}
+{"type":"event_msg","timestamp":"2026-12-06T12:00:01.560Z","payload":{"type":"agent_message","message":"Die Aenderung in src/app.js ist erledigt."}}
+{"type":"event_msg","timestamp":"2026-12-06T12:00:01.580Z","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":1200,"cached_input_tokens":400,"output_tokens":85,"reasoning_output_tokens":20,"total_tokens":1305}}}}
+{"type":"event_msg","timestamp":"2026-12-06T12:00:01.600Z","payload":{"type":"task_complete","turn_id":"t1","last_agent_message":"Die Aenderung in src/app.js ist erledigt."}}
+{"type":"event_msg","timestamp":"2026-12-06T12:00:05.000Z","payload":{"type":"task_started","turn_id":"t2"}}
+{"type":"response_item","timestamp":"2026-12-06T12:00:05.100Z","payload":{"type":"function_call","name":"shell_command","arguments":"{\"command\":\"exit 2\"}","call_id":"call_fail1"}}
+{"type":"response_item","timestamp":"2026-12-06T12:00:05.300Z","payload":{"type":"function_call_output","call_id":"call_fail1","output":"Exit code: 2\nWall time: 0.2 s\nOutput:\ncommand failed\n"}}
+{"type":"event_msg","timestamp":"2026-12-06T12:00:06.000Z","payload":{"type":"turn_aborted","reason":"user_interrupt"}}

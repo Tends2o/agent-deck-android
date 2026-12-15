@@ -1,0 +1,30 @@
+Welches Farbschema?
+ ❯ 1. Dunkel
+   2. AMOLED
+   3. Hell
+Esc to cancel
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+

@@ -4,9 +4,9 @@
 
 **Your pocket Linux workstation for AI coding agents — running 100% locally on Android.**
 
-Run **Antigravity**, **Claude Code**, **Codex**, **Grok**, **OpenCode**, **Hermes Agent**, and a full **Bash terminal** side-by-side inside a self-contained ARM64 Linux + tmux environment right on your phone — with live terminal streaming, structured Chat view, Git diff review, voice dictation, lock-screen status, and 9 languages.
+Run **Antigravity**, **Claude Code**, **Codex**, **Grok**, **OpenCode**, **Hermes Agent**, and a full **Bash terminal** side-by-side inside a self-contained ARM64 Linux + tmux environment right on your phone — with live terminal streaming, real-time Chat v2 with interactive approvals & Antigravity Live Voice, an integrated live Browser tab (`deck-browser`), continuous voice dictation, Git diff review, lock-screen status, and 9 languages.
 
-[![Download APK](https://img.shields.io/badge/Download-APK%20v3.3.1-10B981?style=for-the-badge&logo=android&logoColor=white)](https://github.com/Tends2o/agent-deck-android/releases/latest)
+[![Download APK](https://img.shields.io/badge/Download-APK%20v3.5.0-10B981?style=for-the-badge&logo=android&logoColor=white)](https://github.com/Tends2o/agent-deck-android/releases/latest)
 [![Platform](https://img.shields.io/badge/Platform-Android%208.0%2B%20(ARM64)-14B8A6?style=for-the-badge&logo=android&logoColor=white)](#install-apk)
 [![Agents](https://img.shields.io/badge/AI%20Agents-6%20Harnesses%20%2B%20Bash-3B82F6?style=for-the-badge)](#supported-agents--harnesses)
 [![Languages](https://img.shields.io/badge/Languages-9%20%2B%20Auto-FB923C?style=for-the-badge)](#multi-language-support)
@@ -14,7 +14,7 @@ Run **Antigravity**, **Claude Code**, **Codex**, **Grok**, **OpenCode**, **Herme
 [![License: MIT](https://img.shields.io/badge/License-MIT-F59E0B?style=for-the-badge)](LICENSE)
 
 <p>
-  <a href="https://github.com/Tends2o/agent-deck-android/releases/latest/download/AgentDeck-3.3.1.apk"><b>⬇ Download AgentDeck-3.3.1.apk (ARM64)</b></a>
+  <a href="https://github.com/Tends2o/agent-deck-android/releases/latest/download/AgentDeck-3.5.0.apk"><b>⬇ Download AgentDeck-3.5.0.apk (ARM64)</b></a>
   &nbsp;·&nbsp;
   <a href="https://github.com/Tends2o/agent-deck-android/releases/latest">GitHub Releases &amp; SHA-256</a>
   &nbsp;·&nbsp;
@@ -108,7 +108,8 @@ Every agent runs inside a real PTY streamed over a local WebSocket into `xterm.j
 
 Switch tabs inside any session without interrupting the running agent:
 
-- **Chat** renders rich Markdown, copyable code blocks, search, export, and collapsible **Reasoning & Tool Call** steps.
+- **Chat v2** renders real-time structured Markdown, copyable code blocks, interactive approval/question/plan cards, live Antigravity Voice sessions with transcripts, inline image lightbox & annotations, collapsible **Reasoning & Tool Call** steps, search, and export — staying tightly synchronized with the live Terminal.
+- **Live Browser (`deck-browser`)** embeds an on-device controllable Chromium/WebView browser tab with element snapshots, screenshots into Chat, manual handoff for login/2FA/CAPTCHA, and an instant **STOP** button.
 - **Files** lets you browse project folders, inspect or edit source files with conflict checks, preview images/PDFs/artifacts, and upload attachments directly into the agent prompt.
 - **Changes** shows `git status` and a color-coded unified diff — **tap any diff line** to send an inline review comment straight back to the active agent.
 - **Preview** proxies any local `127.0.0.1` dev server (Vite, Next.js, Flask, etc.) into an isolated preview view with full HMR & WebSocket support.
@@ -141,7 +142,7 @@ Switch tabs inside any session without interrupting the running agent:
 Everything you need to customize Agent Deck is right inside the Settings sheet — no editing dotfiles required:
 
 - **App Language**: Instant live switching across **Auto (System)** + **9 languages** covering the Web UI, server notifications, Android native UI, lock-screen status, and Home Screen Widget.
-- **Voice Dictation (STT)**: Dictate directly into any terminal or chat using **Android on-device speech recognition** (free, zero API key) or your own **Groq Whisper**, **OpenAI Whisper**, **OpenRouter**, or **Custom OpenAI-compatible / self-hosted Whisper** endpoint.
+- **Voice Dictation (STT) & Antigravity Live Voice**: Dictate continuously across natural pauses directly into any terminal or chat using **Android on-device speech recognition** (free, zero API key) or your own **Groq Whisper**, **OpenAI Whisper**, **OpenRouter**, or **Custom OpenAI-compatible / self-hosted Whisper** endpoint, plus full interactive **Live Voice** controls inside Chat for Antigravity.
 - **Optional Agent API Keys**: Prefer API keys over OAuth? Store them safely in the local vault (`~/.agent-deck/secrets.json`, `0600`) — keys are masked in the UI and injected strictly into the matching agent's session only.
 
 <table>
@@ -223,7 +224,7 @@ flowchart LR
 
 <a id="install-apk"></a>
 
-1. **Download & install the ready-made APK** — grab the latest signed **`AgentDeck-3.3.1.apk`** directly from [GitHub Releases](https://github.com/Tends2o/agent-deck-android/releases/latest) (no build tools needed; if you prefer to compile it yourself, see [Building From Source](#building-from-source) below).
+1. **Download & install the ready-made APK** — grab the latest signed **`AgentDeck-3.5.0.apk`** directly from [GitHub Releases](https://github.com/Tends2o/agent-deck-android/releases/latest) (no build tools needed; if you prefer to compile it yourself, see [Building From Source](#building-from-source) below).
    - Requirements: **Android 8.0+ (ARM64 / aarch64)**; allow *Install unknown apps* for your browser or file manager if prompted.
    - You can verify the APK checksum against `SHA256SUMS.txt` on the release page.
 2. **Launch Agent Deck** — on first open, the app automatically unpacks its isolated Linux environment (`node`, `python3`, `git`, `tmux`, `clang`, `pkg`) and starts the local background service.
@@ -307,7 +308,7 @@ cat build.conf
 
 # 4. Build, package, align, and sign the APK
 bash tools/build.sh
-# → Output: out/AgentDeck-3.3.1.apk
+# → Output: out/AgentDeck-3.5.0.apk
 ```
 
 ### Run Automated Tests
