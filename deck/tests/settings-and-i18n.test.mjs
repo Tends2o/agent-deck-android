@@ -18,7 +18,7 @@ function extractPlaceholders(str) {
   return [...String(str).matchAll(/\{(\w+)\}/g)].map(m => m[1]).sort();
 }
 
-test('Web UI i18n.js has complete key and placeholder parity across all 9 languages', () => {
+test('Web UI i18n.js has complete key and placeholder parity across all 10 languages', () => {
   const src = fs.readFileSync(path.join(DECK_ROOT, 'app/src/main/assets/i18n.js'), 'utf8');
   const sandbox = { window: {}, localStorage: { getItem: () => null, setItem: () => {} }, navigator: { language: 'en-US' } };
   sandbox.globalThis = sandbox;
@@ -26,9 +26,9 @@ test('Web UI i18n.js has complete key and placeholder parity across all 9 langua
 
   const i18n = sandbox.window.DeckI18n;
   assert.ok(i18n, 'DeckI18n should be exposed');
-  assert.equal(i18n.LANGUAGES.length, 9);
+  assert.equal(i18n.LANGUAGES.length, 10);
 
-  const expectedLangs = ['en', 'de', 'es', 'fr', 'it', 'pt', 'tr', 'ja', 'zh'];
+  const expectedLangs = ['en', 'de', 'es', 'fr', 'it', 'pt', 'tr', 'ja', 'zh', 'ru'];
   assert.deepEqual(Array.from(i18n.LANGUAGES, l => l.code), expectedLangs);
 
   const baseKeys = Object.keys(i18n.DICT.en).sort();
@@ -55,9 +55,15 @@ test('Web UI i18n.js has complete key and placeholder parity across all 9 langua
   assert.equal(i18n.t('active_count', { count: 3 }), '3 aktiv');
   assert.equal(i18n.getDictationBcp47('ja'), 'ja-JP');
   assert.equal(i18n.getDictationBcp47('auto'), 'de-DE');
+
+  i18n.setLang('ru');
+  assert.equal(i18n.getEffectiveLang(), 'ru');
+  assert.equal(i18n.getLocale(), 'ru-RU');
+  assert.equal(i18n.getDictationBcp47('auto'), 'ru-RU');
+  assert.equal(i18n.t('settings_title'), 'Настройки');
 });
 
-test('Server i18n-server.mjs supports all 9 languages without missing keys', () => {
+test('Server i18n-server.mjs supports all 10 languages without missing keys', () => {
   const keys = [
     'waiting_input', 'status_question', 'detail_approval',
     'agent_done', 'status_ready', 'detail_done',
@@ -67,7 +73,7 @@ test('Server i18n-server.mjs supports all 9 languages without missing keys', () 
     'invalid_provider', 'invalid_language', 'invalid_model',
     'invalid_endpoint', 'invalid_key', 'recording_too_long', 'wav_expected'
   ];
-  assert.equal(SUPPORTED_SERVER_LANGS.length, 9);
+  assert.equal(SUPPORTED_SERVER_LANGS.length, 10);
   for (const lang of SUPPORTED_SERVER_LANGS) {
     for (const k of keys) {
       const rendered = serverT(lang, k, { name: 'Claude', provider: 'Groq', status: 500 });
@@ -77,10 +83,10 @@ test('Server i18n-server.mjs supports all 9 languages without missing keys', () 
   }
 });
 
-test('Android DeckStrings.java covers all 9 languages with identical key sets', () => {
+test('Android DeckStrings.java covers all 10 languages with identical key sets', () => {
   const javaPath = path.join(PROJECT_ROOT, 'android/src/main/java/de/privat/agentendeck/local/DeckStrings.java');
   const src = fs.readFileSync(javaPath, 'utf8');
-  const langs = ['en', 'de', 'es', 'fr', 'it', 'pt', 'tr', 'ja', 'zh'];
+  const langs = ['en', 'de', 'es', 'fr', 'it', 'pt', 'tr', 'ja', 'zh', 'ru'];
   const keySets = {};
   for (const lang of langs) {
     const m = src.match(new RegExp(`put\\("${lang}", new String\\[\\]\\{([\\s\\S]*?)\\}\\);`));
@@ -103,6 +109,18 @@ test('settings.mjs stores secrets safely (0600), masks API keys, validates endpo
     assert.equal(init.language, 'auto');
     assert.equal(init.stt.provider, 'android-local');
     assert.equal(init.stt.cloudReady, false);
+    assert.equal(init.stt.providers.openrouter.defaultModel, 'microsoft/mai-transcribe-2.5');
+    assert.equal(STT_PROVIDERS.openrouter.defaultModel, 'microsoft/mai-transcribe-2.5');
+
+    // Configure Russian UI + OpenRouter MAI-Transcribe 2.5
+    const afterOr = store.patchSettings({
+      language: 'ru',
+      stt: { provider: 'openrouter', language: 'ru', model: 'microsoft/mai-transcribe-2.5', apiKey: 'sk-or-v1-test-1234567890' }
+    });
+    assert.equal(afterOr.language, 'ru');
+    assert.equal(afterOr.stt.provider, 'openrouter');
+    assert.equal(afterOr.stt.model, 'microsoft/mai-transcribe-2.5');
+    assert.equal(afterOr.stt.cloudReady, true);
 
     // Configure Groq STT key
     const afterGroq = store.patchSettings({

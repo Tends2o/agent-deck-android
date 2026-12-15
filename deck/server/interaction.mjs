@@ -9,10 +9,11 @@ const OVERLAY_TITLE_RE = /^(?:Select model|Select Model and Effort|Switch [Mm]od
 const IDLE_HINT_RE = /(?:\?\s*for\s*shortcuts|shift\+tab\s+to\s+cycle|tab\s+agents\s+ctrl\+p\s+commands|Run\s+\/connect\s+to\s+add)/i;
 const TITLE_RE = /(?:\?\s*$|^(?:Do you want|Would you like|Allow|Approve|Proceed|Ready to code|Do you trust|Quick safety check|Select model|Select Model|Switch [Mm]odel|Choose\b|Pick\b|Which\b|Welches\b|Möchtest\b))/i;
 const FREETEXT_RE = /(?:tell .+ what to (?:do differently|change)|type something|something else|\bother\b|andere antwort|freitext|\bcustom\b)/i;
-const VOICE_STATUS_RE = /(?:^|\n)(?:[●○•]\s*)?Recording\s+\d{1,2}:\d{2}\b|\benter or f5 to insert\b|\bfinishing up\.\.\.\s+enter or f5\b|(?:^|\n)(?:[●○•✦◉◎⠁-⣿]\s*)?(?:Connecting|Reconnecting)(?:\.\.\.|…)\s*(?:\(\d+\/\d+\)\s*)?esc to cancel\b|\b(?:live\s+voice|live\s+chat|voice\s+chat|voice\s+mode)\b[^\n]*(?:\besc\b|\bf[67]\b|\bto\s+(?:mute|unmute|stop|end)\b|\blistening\b|\bspeaking\b|\bmuted\b)|\bf7\s+to\s+(?:stop|end)\b/im;
+const VOICE_STATUS_RE = /(?:^|\n)\s*(?:[●○•]\s*)?Recording\s+\d{1,2}:\d{2}\b|\benter or f5 to insert\b|\bfinishing up\.\.\.\s+enter or f5\b|(?:^|\n)\s*(?:[●○•✦◉◎⠁-⣿]\s*)?(?:Connecting|Reconnecting)(?:\.\.\.|…)\s*(?:\(\d+\/\d+\)\s*)?esc to cancel\b|(?:^|\n)\s*(?:[●○•🎙🎤]\s*)?Live\s+\d{1,2}:\d{2}\b[^\n]*(?:\bstarting\b|\blistening\b|\bspeaking\b|\btalking\b|\bmuted\b|\bf6\s+(?:mute|unmute)\b|\besc\s+hang\s+up\b)|\b(?:live\s+voice|live\s+chat|voice\s+chat|voice\s+mode)\b[^\n]*(?:\besc\b|\bf[67]\b|\bto\s+(?:mute|unmute|stop|end)\b|\blistening\b|\bspeaking\b|\bmuted\b)|\bf7\s+to\s+(?:stop|end)\b/im;
 const VOICE_DICT_LINE_RE = /^(?:[●○•]\s*)?Recording\s+\d{1,2}:\d{2}\b|\benter or f5 to insert\b|\bfinishing up\.\.\.\s+enter or f5\b/i;
 const VOICE_CONNECT_LINE_RE = /^(?:[●○•✦◉◎⠁-⣿]\s*)?(?:Connecting|Reconnecting)(?:\.\.\.|…)?(?:\s*\(\d+\/\d+\))?\s+esc to cancel\b/i;
-const VOICE_LIVE_LINE_RE = /\bf7\s+to\s+(?:stop|end)\b|\b(?:live\s+voice|live\s+chat|voice\s+chat|voice\s+mode)\b[^\n]*(?:\besc\b|\bf[67]\b|\bto\s+(?:mute|unmute|stop|end)\b|\blistening\b|\bspeaking\b|\bmuted\b)|\bto\s+(?:mute|unmute)\b[^\n]*(?:\bf7\b|\besc\b|\bvoice\b)/i;
+const VOICE_LIVE_LINE_RE = /^(?:[●○•🎙🎤]\s*)?Live\s+\d{1,2}:\d{2}\b[^\n]*(?:\bstarting\b|\blistening\b|\bspeaking\b|\btalking\b|\bthinking\b|\bmuted\b|\bf6\s+(?:mute|unmute)\b|\besc\s+hang\s+up\b)|\bf7\s+to\s+(?:stop|end)\b|\b(?:live\s+voice|live\s+chat|voice\s+chat|voice\s+mode)\b[^\n]*(?:\besc\b|\bf[67]\b|\bto\s+(?:mute|unmute|stop|end)\b|\blistening\b|\bspeaking\b|\bmuted\b)|\b(?:f6|to)\s+(?:mute|unmute)\b[^\n]*(?:\bf7\b|\besc\b|\bhang\s+up\b|\bvoice\b)/i;
+const VOICE_ERR_RE = /(?:Stopped voice chat[^\n]*(?:playback failed|failed|error)|Couldn't open the speaker|No audio player found|microphone blocked|pw_context_connect\(\) failed)/i;
 
 export function parseVoiceState(rawScreenText) {
   if (!rawScreenText || typeof rawScreenText !== 'string') return null;
@@ -52,14 +53,36 @@ export function parseVoiceState(rawScreenText) {
   const hasIdleBottom = bottom4.some(l => IDLE_HINT_RE.test(l));
 
   if (!connectLine && !liveStatusLine && !(hasUnclosedStart && !hasIdleBottom)) {
+    // Surface recent voice failure (e.g., playback failed / speaker error) if Stopped voice chat failed
+    if (stoppedIdx >= 0 && stoppedIdx >= tailLines.length - 8) {
+      const stopSlice = tailLines
+        .slice(stoppedIdx, Math.min(tailLines.length, stoppedIdx + 4))
+        .filter(l => !IDLE_HINT_RE.test(l) && !/^[>❯›]\s*$/.test(l));
+      const joined = stopSlice.join(' ');
+      if (VOICE_ERR_RE.test(joined)) {
+        const cleanErr = joined.replace(/^.*?Stopped voice chat[^:]*:\s*/i, '').trim() || joined;
+        return {
+          active: false,
+          mode: 'live',
+          phase: 'error',
+          muted: false,
+          error: cleanErr.slice(0, 220),
+          status: stopSlice[0] || 'Stopped voice chat',
+          lines: stopSlice,
+          sig: sha1(`error|${cleanErr}`)
+        };
+      }
+    }
     return null;
   }
 
+  const isGenericConnect = !!connectLine && !liveStatusLine && !hasUnclosedStart;
+  const mode = isGenericConnect ? 'connecting' : 'live';
   const statusLine = liveStatusLine || connectLine || tailLines[startedIdx] || 'Live voice';
-  const statusBlob = bottom6.join('\n');
-  const muted = /\bmuted\b|\bto unmute\b/i.test(statusBlob);
+  const statusBlob = (liveStatusLine ? `${liveStatusLine}\n` : '') + bottom6.join('\n');
+  const muted = /\bmuted\b|\bf6\s+unmute\b|\bto unmute\b/i.test(statusBlob);
   let phase = 'active';
-  if (connectLine && !liveStatusLine) phase = 'connecting';
+  if ((connectLine && !liveStatusLine) || /\bstarting\b|\bconnecting\b|\breconnecting\b/i.test(statusLine)) phase = 'connecting';
   else if (muted) phase = 'muted';
   else if (/\bspeaking\b|\btalking\b/i.test(statusBlob)) phase = 'speaking';
   else if (/\blistening\b/i.test(statusBlob)) phase = 'listening';
@@ -72,12 +95,12 @@ export function parseVoiceState(rawScreenText) {
 
   return {
     active: true,
-    mode: 'live',
+    mode,
     phase,
     muted,
     status: statusLine,
     lines: preview,
-    sig: sha1(`live|${phase}|${muted ? 1 : 0}|${statusLine}|${preview.join('\n')}`)
+    sig: sha1(`${mode}|${phase}|${muted ? 1 : 0}|${statusLine}|${preview.join('\n')}`)
   };
 }
 
@@ -551,7 +574,8 @@ export function parseInteraction(rawScreenText, readScreenResult = null, pending
     (/(?:^|\s)Select model\s+esc$/i.test(tailText));
   if (readScreenResult?.uiOverlay || (hasOverlayHint && !/shift\+tab\s+to\s+cycle/i.test(tailText)) || (overlayTitle && /\besc\b/i.test(tailText))) {
     const cursorMenu = parseUnnumberedCursorMenu(tailEntries);
-    if (!overlayTitle && !cursorMenu && (VOICE_STATUS_RE.test(tailText) || parseVoiceState(rawScreenText))) {
+    const voiceNow = parseVoiceState(rawScreenText);
+    if (!overlayTitle && !cursorMenu && (VOICE_STATUS_RE.test(tailText) || voiceNow?.active)) {
       return null;
     }
     const lines = cleanLines.slice(-16);

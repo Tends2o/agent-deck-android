@@ -1,4 +1,4 @@
-export const SUPPORTED_SERVER_LANGS = ['en', 'de', 'es', 'fr', 'it', 'pt', 'tr', 'ja', 'zh'];
+export const SUPPORTED_SERVER_LANGS = ['en', 'de', 'es', 'fr', 'it', 'pt', 'tr', 'ja', 'zh', 'ru'];
 
 const STRINGS = {
   en: {
@@ -234,6 +234,32 @@ const STRINGS = {
     wav_expected: '需要 16 kHz WAV 音频。',
     media_new_in_step: '此步骤中的新图像',
     browser_offline: '浏览器未打开。'
+  },
+  ru: {
+    waiting_input: '{name} ожидает ввода',
+    status_question: 'Вопрос',
+    detail_approval: 'В терминале требуется подтверждение или ответ.',
+    agent_done: '{name} завершил работу',
+    status_ready: 'Готово',
+    detail_done: 'Задача выполнена — можно переходить к следующему шагу.',
+    agent_ended: '{name} завершён',
+    status_ended: 'Завершено',
+    detail_ended: 'Сессия завершена — история сохранена.',
+    test_headline: '{name} завершил работу (Тест)',
+    test_detail: 'Всплывающие уведомления и статус на экране блокировки активны.',
+    stt_local_only: 'Облачная диктовка не выбрана. Выберите облачного провайдера в Настройках или используйте локальное распознавание речи Android.',
+    stt_no_key: 'API-ключ для {provider} не задан. Добавьте ключ в Настройки → Диктовка.',
+    stt_bad_endpoint: 'Пользовательский адрес диктовки не задан или некорректен. Укажите HTTPS- или localhost-URL в Настройках.',
+    stt_http_error: 'Ошибка распознавания речи (HTTP {status}).',
+    invalid_provider: 'Неизвестный провайдер диктовки.',
+    invalid_language: 'Неподдерживаемый код языка.',
+    invalid_model: 'Недопустимое название модели.',
+    invalid_endpoint: 'Пользовательский адрес должен использовать https:// или локальный http://127.0.0.1 / localhost.',
+    invalid_key: 'Некорректное значение API-ключа.',
+    recording_too_long: 'Запись слишком длинная (макс. 12 МБ).',
+    wav_expected: 'Ожидается аудио WAV 16 кГц.',
+    media_new_in_step: 'Новые изображения на этом шаге',
+    browser_offline: 'Браузер не открыт.'
   }
 };
 

@@ -228,13 +228,24 @@ function voiceStateKey(v) {
   return `${v.sig || ''}:${v.mode || ''}:${v.phase || ''}:${v.muted ? 1 : 0}`;
 }
 
+function broadcastVoice(s, payload) {
+  const sent = new Set();
+  for (const ws of wss.clients) {
+    if (ws.readyState !== 1 || !ws._authed) continue;
+    if (ws._chatSubs?.has(s.id) || s.clients?.has(ws)) {
+      if (sent.has(ws)) continue;
+      sent.add(ws);
+      wsSend(ws, payload);
+    }
+  }
+}
+
 function clearSessionVoice(s) {
   if (!s?.rt) return;
   if (s.rt.voice) {
     const wasActive = !!s.rt.voice.active;
     s.rt.voice = null;
-    broadcastChatSubs(s.id, { type: 'chat:voice', id: s.id, voice: null });
-    broadcast(s, { type: 'chat:voice', id: s.id, voice: null });
+    broadcastVoice(s, { type: 'chat:voice', id: s.id, voice: null });
     if (wasActive && transcriptHub.hasAdapter(s.agent)) {
       transcriptHub.refresh(s).catch(() => {});
     }
@@ -250,19 +261,36 @@ function syncSessionVoice(s, rawText) {
   }
   const prev = s.rt.voice || null;
   const parsed = parseVoiceState(rawText);
-  const next = parsed
+  if (parsed && parsed.active === false && parsed.error) {
+    const prevWasActive = !!prev?.active;
+    s.rt.voice = null;
+    const isNewErr = parsed.sig && parsed.sig !== s.rt.lastVoiceErrSig;
+    if (isNewErr) s.rt.lastVoiceErrSig = parsed.sig;
+    if (prevWasActive || isNewErr) {
+      broadcastVoice(s, { type: 'chat:voice', id: s.id, voice: null, ...(isNewErr ? { error: parsed.error } : {}) });
+    }
+    if (prevWasActive && transcriptHub.hasAdapter(s.agent)) {
+      setTimeout(() => transcriptHub.refresh(s).catch(() => {}), 350).unref?.();
+      setTimeout(() => transcriptHub.refresh(s).catch(() => {}), 1400).unref?.();
+    }
+    return null;
+  }
+  let resolvedParsed = parsed;
+  if (parsed && parsed.active && parsed.mode === 'connecting') {
+    const inferredMode = s.rt.lastVoiceKey === 'f5' ? 'dictating' : 'live';
+    resolvedParsed = { ...parsed, mode: inferredMode };
+  }
+  const next = resolvedParsed && resolvedParsed.active
     ? {
-        ...parsed,
-        startedAt: (prev?.active && prev.mode === parsed.mode && prev.startedAt) ? prev.startedAt : Date.now()
+        ...resolvedParsed,
+        startedAt: (prev?.active && prev.mode === resolvedParsed.mode && prev.startedAt) ? prev.startedAt : Date.now()
       }
     : null;
   const prevKey = voiceStateKey(prev);
   const nextKey = voiceStateKey(next);
   s.rt.voice = next;
   if (prevKey !== nextKey) {
-    const payload = { type: 'chat:voice', id: s.id, voice: next };
-    broadcastChatSubs(s.id, payload);
-    broadcast(s, payload);
+    broadcastVoice(s, { type: 'chat:voice', id: s.id, voice: next });
     if (prev?.active && !next?.active && transcriptHub.hasAdapter(s.agent)) {
       setTimeout(() => transcriptHub.refresh(s).catch(() => {}), 350).unref?.();
       setTimeout(() => transcriptHub.refresh(s).catch(() => {}), 1400).unref?.();
@@ -1787,11 +1815,13 @@ function key(s, name) {
     s.inputBuf = '';
   } else if (name === 'f5' || name === 'f6' || name === 'f7') {
     s.lastInputAt = Date.now();
-    for (const d of [250, 700, 1500, 3000]) {
+    s.rt ||= {};
+    if (name === 'f5' || name === 'f6') s.rt.lastVoiceKey = name;
+    for (const d of [200, 600, 1400, 2800]) {
       const t = setTimeout(() => sampleScreens().catch(() => {}), d);
       t.unref?.();
     }
-    if (name === 'f7' && transcriptHub.hasAdapter(s.agent)) {
+    if ((name === 'f5' || name === 'f7') && transcriptHub.hasAdapter(s.agent)) {
       for (const d of [500, 1600]) {
         const t = setTimeout(() => transcriptHub.refresh(s).catch(() => {}), d);
         t.unref?.();
@@ -1799,9 +1829,18 @@ function key(s, name) {
     }
   } else if (name === 'escape' || name === 'ctrl-c' || name === 'rewind') {
     s.inputBuf = '';
-    if (outbox.hasQueued(s.id) || s.rt?.voice?.active) {
-      const t = setTimeout(() => sampleScreens().catch(() => {}), 320);
-      t.unref?.();
+    const hadVoice = !!s.rt?.voice?.active;
+    if (outbox.hasQueued(s.id) || hadVoice) {
+      for (const d of hadVoice ? [180, 550, 1200] : [320]) {
+        const t = setTimeout(() => sampleScreens().catch(() => {}), d);
+        t.unref?.();
+      }
+      if (hadVoice && transcriptHub.hasAdapter(s.agent)) {
+        for (const d of [450, 1500]) {
+          const t = setTimeout(() => transcriptHub.refresh(s).catch(() => {}), d);
+          t.unref?.();
+        }
+      }
     }
   } else if (name === 'backspace') {
     s.inputBuf = typeof s.inputBuf === 'string' ? s.inputBuf.slice(0, -1) : '';
@@ -2080,18 +2119,35 @@ async function transcribe(wav, langOverride = null) {
   if (!rt.apiKey && !rt.loopback) {
     throw new ApiError(503, serverT(uiLang, 'stt_no_key', { provider: rt.label }));
   }
-  const form = new FormData();
-  if (rt.model) form.set('model', rt.model);
-  if (rt.language && rt.language !== 'auto') form.set('language', rt.language);
-  if (rt.prompt) form.set('prompt', rt.prompt);
-  form.set('file', new Blob([wav], { type: 'audio/wav' }), 'recording.wav');
+  const isOpenRouter = rt.provider === 'openrouter' || /(?:^|\/\/)openrouter\.ai\//i.test(rt.endpoint);
   const headers = {};
   if (rt.apiKey) headers.Authorization = 'Bearer ' + rt.apiKey;
-  if (rt.provider === 'openrouter') headers['X-Title'] = 'Agent Deck';
+  let reqBody;
+  if (isOpenRouter) {
+    headers['Content-Type'] = 'application/json';
+    headers['HTTP-Referer'] = 'https://github.com/Tends2o/agent-deck-android';
+    headers['X-Title'] = 'Agent Deck';
+    const payload = {
+      model: rt.model || 'microsoft/mai-transcribe-2.5',
+      input_audio: {
+        data: wav.toString('base64'),
+        format: 'wav'
+      }
+    };
+    if (rt.language && rt.language !== 'auto') payload.language = rt.language;
+    reqBody = JSON.stringify(payload);
+  } else {
+    const form = new FormData();
+    if (rt.model) form.set('model', rt.model);
+    if (rt.language && rt.language !== 'auto') form.set('language', rt.language);
+    if (rt.prompt) form.set('prompt', rt.prompt);
+    form.set('file', new Blob([wav], { type: 'audio/wav' }), 'recording.wav');
+    reqBody = form;
+  }
   const response = await fetch(rt.endpoint, {
     method: 'POST',
     headers,
-    body: form,
+    body: reqBody,
     signal: AbortSignal.timeout(90000)
   });
   if (!response.ok) {
@@ -2104,7 +2160,7 @@ async function transcribe(wav, langOverride = null) {
     throw new ApiError(502, detail ? `${msg} ${String(detail).slice(0, 180)}` : msg);
   }
   const parsed = await response.json();
-  return { text: parsed.text || '', model: rt.model, provider: rt.provider };
+  return { text: parsed.text || parsed.transcript || '', model: rt.model, provider: rt.provider };
 }
 
 function isTrustedOrigin(origin) {

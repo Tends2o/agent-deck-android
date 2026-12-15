@@ -1,0 +1,127 @@
+#!/data/data/app.agdeck/files/usr/bin/bash
+# agdeck-robust: deck-audio-wrap v1
+# Unified PulseAudio wrapper for pw-cat, pw-play, pw-record, aplay, arecord on Android/Agent Deck.
+# Prevents broken PipeWire binaries (Host is down) from killing Antigravity Live Voice playback/recording.
+set -eu
+
+PROG="$(basename "$0")"
+MODE="play"
+IS_ALSA=0
+case "$PROG" in
+  pw-play) MODE="play" ;;
+  aplay) MODE="play"; IS_ALSA=1 ;;
+  pw-record) MODE="record" ;;
+  arecord) MODE="record"; IS_ALSA=1 ;;
+  pw-cat) MODE="play" ;;
+esac
+
+rate=""
+channels=""
+fmt="s16le"
+raw=0
+latency=""
+out=""
+
+map_fmt() {
+  case "${1,,}" in
+    s16|s16_le|s16le) echo "s16le" ;;
+    s16_be|s16be) echo "s16be" ;;
+    s24|s24_le|s24le) echo "s24le" ;;
+    s32|s32_le|s32le) echo "s32le" ;;
+    f32|f32_le|f32le|float_le|float32le) echo "float32le" ;;
+    u8) echo "u8" ;;
+    *) echo "$1" ;;
+  esac
+}
+
+parse_latency_ms() {
+  local v="${1,,}"
+  if [[ "$v" =~ ^([0-9]+)ms$ ]]; then
+    echo "${BASH_REMATCH[1]}"
+  elif [[ "$v" =~ ^([0-9]+)$ ]]; then
+    echo "$v"
+  fi
+}
+
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --version|-V)
+      echo "$PROG (PulseAudio wrapper for Agent Deck)"
+      exit 0
+      ;;
+    --playback) MODE="play" ;;
+    --record) MODE="record" ;;
+    -p)
+      [ "$IS_ALSA" -eq 0 ] && MODE="play"
+      ;;
+    -r)
+      if [ "$IS_ALSA" -eq 1 ]; then
+        rate="${2:-}"; shift
+      else
+        MODE="record"
+      fi
+      ;;
+    --rate) rate="${2:-}"; shift ;;
+    --rate=*) rate="${1#*=}" ;;
+    -c|--channels) channels="${2:-}"; shift ;;
+    --channels=*) channels="${1#*=}" ;;
+    -f|--format) fmt="$(map_fmt "${2:-}")"; shift ;;
+    --format=*) fmt="$(map_fmt "${1#*=}")" ;;
+    -t|--file-type)
+      [ "${2:-}" = "raw" ] && raw=1
+      shift
+      ;;
+    --file-type=*)
+      [ "${1#*=}" = "raw" ] && raw=1
+      ;;
+    --raw|-a|--raw-audio) raw=1 ;;
+    --latency|--latency-msec)
+      latency="$(parse_latency_ms "${2:-}")"
+      shift
+      ;;
+    --latency=*|--latency-msec=*)
+      latency="$(parse_latency_ms "${1#*=}")"
+      ;;
+    -D|--device|-B|--buffer-time|-F|--period-time|-d|--duration|--buffer-size|--period-size|--target|--channel-map|--media-type|--media-category|--media-role|--properties|--quality|--volume|-P)
+      shift
+      ;;
+    --device=*|--buffer-time=*|--period-time=*|--duration=*|--buffer-size=*|--period-size=*|--target=*|--channel-map=*|--media-type=*|--media-category=*|--media-role=*|--properties=*|--quality=*|--volume=*)
+      ;;
+    -q|--quiet|-v|--verbose|-N|--nonblock|--list-targets) ;;
+    -) out="-" ;;
+    -*) ;;
+    *) out="$1" ;;
+  esac
+  shift
+done
+
+if command -v pulseaudio >/dev/null 2>&1; then
+  if ! pulseaudio --check 2>/dev/null; then
+    pulseaudio --start --exit-idle-time=-1 2>/dev/null || true
+  fi
+fi
+
+if [ "$MODE" = "record" ]; then
+  lat="${latency:-40}"
+  args=(--raw "--format=$fmt" "--latency-msec=$lat")
+  [ -n "$rate" ] && args+=("--rate=$rate")
+  [ -n "$channels" ] && args+=("--channels=$channels")
+  if [ -n "$out" ] && [ "$out" != "-" ]; then
+    exec parec "${args[@]}" "$out"
+  else
+    exec parec "${args[@]}"
+  fi
+else
+  lat="${latency:-60}"
+  args=("--latency-msec=$lat")
+  if [ "$raw" -eq 1 ] || [ -z "$out" ] || [ "$out" = "-" ]; then
+    args=(--raw "--format=$fmt" "${args[@]}")
+    [ -n "$rate" ] && args+=("--rate=$rate")
+    [ -n "$channels" ] && args+=("--channels=$channels")
+  fi
+  if [ -n "$out" ] && [ "$out" != "-" ]; then
+    exec paplay "${args[@]}" "$out"
+  else
+    exec paplay "${args[@]}"
+  fi
+fi

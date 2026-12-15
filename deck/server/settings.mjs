@@ -23,7 +23,13 @@ export const STT_PROVIDERS = Object.freeze({
     id: 'openrouter',
     label: 'OpenRouter',
     cloud: true,
-    defaultModel: 'microsoft/mai-transcribe-2',
+    defaultModel: 'microsoft/mai-transcribe-2.5',
+    models: Object.freeze([
+      'microsoft/mai-transcribe-2.5',
+      'microsoft/mai-transcribe-2',
+      'openai/gpt-4o-mini-transcribe',
+      'openai/whisper-large-v3-turbo'
+    ]),
     endpoint: 'https://openrouter.ai/api/v1/audio/transcriptions',
     envVar: 'OPENROUTER_API_KEY'
   }),
@@ -32,6 +38,7 @@ export const STT_PROVIDERS = Object.freeze({
     label: 'OpenAI',
     cloud: true,
     defaultModel: 'whisper-1',
+    models: Object.freeze(['whisper-1', 'gpt-4o-mini-transcribe', 'gpt-4o-transcribe']),
     endpoint: 'https://api.openai.com/v1/audio/transcriptions',
     envVar: 'OPENAI_API_KEY'
   }),
@@ -40,6 +47,7 @@ export const STT_PROVIDERS = Object.freeze({
     label: 'Groq',
     cloud: true,
     defaultModel: 'whisper-large-v3-turbo',
+    models: Object.freeze(['whisper-large-v3-turbo', 'whisper-large-v3']),
     endpoint: 'https://api.groq.com/openai/v1/audio/transcriptions',
     envVar: 'GROQ_API_KEY'
   }),
@@ -226,6 +234,7 @@ export function createSettingsStore(stateDir, envSource = process.env) {
         label: def.label,
         cloud: def.cloud,
         defaultModel: def.defaultModel,
+        models: def.models ? [...def.models] : [],
         keyConfigured: !!eff.key,
         keySource: eff.source,
         keyHint: eff.key ? maskSecret(eff.key) : ''

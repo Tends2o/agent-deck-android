@@ -2431,6 +2431,11 @@ html[data-theme="light"] .c2-comp-live.recording {
   cursor: pointer;
 }
 .c2-voice-btn:hover { background: var(--hover); }
+.c2-voice-btn.is-muted {
+  background: color-mix(in srgb, var(--amber) 18%, var(--raised));
+  border-color: color-mix(in srgb, var(--amber) 55%, transparent);
+  color: var(--amber);
+}
 .c2-voice-stop {
   background: color-mix(in srgb, var(--crimson, #f43f5e) 18%, var(--raised));
   border-color: color-mix(in srgb, var(--crimson, #f43f5e) 52%, transparent);

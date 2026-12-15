@@ -4,17 +4,17 @@
 
 **Your pocket Linux workstation for AI coding agents — running 100% locally on Android.**
 
-Run **Antigravity**, **Claude Code**, **Codex**, **Grok**, **OpenCode**, **Hermes Agent**, and a full **Bash terminal** side-by-side inside a self-contained ARM64 Linux + tmux environment right on your phone — with live terminal streaming, real-time Chat v2 with interactive approvals & Antigravity Live Voice, an integrated live Browser tab (`deck-browser`), continuous voice dictation, Git diff review, lock-screen status, and 9 languages.
+Run **Antigravity**, **Claude Code**, **Codex**, **Grok**, **OpenCode**, **Hermes Agent**, and a full **Bash terminal** side-by-side inside a self-contained ARM64 Linux + tmux environment right on your phone — with live terminal streaming, real-time Chat v2 with interactive approvals & Antigravity Live Voice, an integrated live Browser tab (`deck-browser`), continuous voice dictation, Git diff review, lock-screen status, and 10 languages.
 
-[![Download APK](https://img.shields.io/badge/Download-APK%20v3.5.0-10B981?style=for-the-badge&logo=android&logoColor=white)](https://github.com/Tends2o/agent-deck-android/releases/latest)
+[![Download APK](https://img.shields.io/badge/Download-APK%20v3.5.1-10B981?style=for-the-badge&logo=android&logoColor=white)](https://github.com/Tends2o/agent-deck-android/releases/latest)
 [![Platform](https://img.shields.io/badge/Platform-Android%208.0%2B%20(ARM64)-14B8A6?style=for-the-badge&logo=android&logoColor=white)](#install-apk)
 [![Agents](https://img.shields.io/badge/AI%20Agents-6%20Harnesses%20%2B%20Bash-3B82F6?style=for-the-badge)](#supported-agents--harnesses)
-[![Languages](https://img.shields.io/badge/Languages-9%20%2B%20Auto-FB923C?style=for-the-badge)](#multi-language-support)
+[![Languages](https://img.shields.io/badge/Languages-10%20%2B%20Auto-FB923C?style=for-the-badge)](#multi-language-support)
 [![Privacy](https://img.shields.io/badge/Privacy-100%25%20Local%20%26%20BYOK-A78BFA?style=for-the-badge)](#security--privacy-model)
 [![License: MIT](https://img.shields.io/badge/License-MIT-F59E0B?style=for-the-badge)](LICENSE)
 
 <p>
-  <a href="https://github.com/Tends2o/agent-deck-android/releases/latest/download/AgentDeck-3.5.0.apk"><b>⬇ Download AgentDeck-3.5.0.apk (ARM64)</b></a>
+  <a href="https://github.com/Tends2o/agent-deck-android/releases/latest/download/AgentDeck-3.5.1.apk"><b>⬇ Download AgentDeck-3.5.1.apk (ARM64)</b></a>
   &nbsp;·&nbsp;
   <a href="https://github.com/Tends2o/agent-deck-android/releases/latest">GitHub Releases &amp; SHA-256</a>
   &nbsp;·&nbsp;
@@ -137,12 +137,12 @@ Switch tabs inside any session without interrupting the running agent:
 
 ---
 
-### 4. Settings: 9 Languages, BYOK Voice Dictation & Local API Key Vault
+### 4. Settings: 10 Languages, BYOK Voice Dictation & Local API Key Vault
 
 Everything you need to customize Agent Deck is right inside the Settings sheet — no editing dotfiles required:
 
-- **App Language**: Instant live switching across **Auto (System)** + **9 languages** covering the Web UI, server notifications, Android native UI, lock-screen status, and Home Screen Widget.
-- **Voice Dictation (STT) & Antigravity Live Voice**: Dictate continuously across natural pauses directly into any terminal or chat using **Android on-device speech recognition** (free, zero API key) or your own **Groq Whisper**, **OpenAI Whisper**, **OpenRouter**, or **Custom OpenAI-compatible / self-hosted Whisper** endpoint, plus full interactive **Live Voice** controls inside Chat for Antigravity.
+- **App Language**: Instant live switching across **Auto (System)** + **10 languages** (including **Russian / Русский**) covering the Web UI, server notifications, Android native UI, lock-screen status, and Home Screen Widget.
+- **Voice Dictation (STT) & Antigravity Live Voice**: Dictate continuously across natural pauses directly into any terminal or chat using **Android on-device speech recognition** (free, zero API key) or your own **OpenRouter (`microsoft/mai-transcribe-2.5`)**, **Groq Whisper**, **OpenAI Whisper**, or **Custom OpenAI-compatible / self-hosted Whisper** endpoint, plus full interactive **Live Voice** controls inside Chat for Antigravity.
 - **Optional Agent API Keys**: Prefer API keys over OAuth? Store them safely in the local vault (`~/.agent-deck/secrets.json`, `0600`) — keys are masked in the UI and injected strictly into the matching agent's session only.
 
 <table>
@@ -224,7 +224,7 @@ flowchart LR
 
 <a id="install-apk"></a>
 
-1. **Download & install the ready-made APK** — grab the latest signed **`AgentDeck-3.5.0.apk`** directly from [GitHub Releases](https://github.com/Tends2o/agent-deck-android/releases/latest) (no build tools needed; if you prefer to compile it yourself, see [Building From Source](#building-from-source) below).
+1. **Download & install the ready-made APK** — grab the latest signed **`AgentDeck-3.5.1.apk`** directly from [GitHub Releases](https://github.com/Tends2o/agent-deck-android/releases/latest) (no build tools needed; if you prefer to compile it yourself, see [Building From Source](#building-from-source) below).
    - Requirements: **Android 8.0+ (ARM64 / aarch64)**; allow *Install unknown apps* for your browser or file manager if prompted.
    - You can verify the APK checksum against `SHA256SUMS.txt` on the release page.
 2. **Launch Agent Deck** — on first open, the app automatically unpacks its isolated Linux environment (`node`, `python3`, `git`, `tmux`, `clang`, `pkg`) and starts the local background service.
@@ -237,7 +237,7 @@ flowchart LR
 4. **Sign in or add your keys**:
    - Either sign in interactively via each agent's native OAuth flow (e.g. `claude`, `agy`, `/connect` in OpenCode, `/setup` in Hermes), **or**
    - Open **⚙ Settings → Optional Agent API Keys** and paste your own provider keys.
-5. **Configure Language & Voice Dictation** — in **⚙ Settings**, pick your preferred language (9 languages + Auto) and choose **Android Local** or a cloud Whisper engine (**Groq**, **OpenAI**, **OpenRouter**, or **Custom**).
+5. **Configure Language & Voice Dictation** — in **⚙ Settings**, pick your preferred language (10 languages + Auto) and choose **Android Local** or a cloud STT engine (**OpenRouter MAI-Transcribe 2.5**, **Groq**, **OpenAI**, or **Custom**).
 
 ### Recommended Android Device Settings
 
@@ -264,6 +264,7 @@ Switch languages anytime in **⚙ Settings → Appearance & Language** (no resta
 | `tr` | Türkçe (Turkish) | ✅ | ✅ | ✅ | ✅ |
 | `ja` | 日本語 (Japanese) | ✅ | ✅ | ✅ | ✅ |
 | `zh` | 中文 (Chinese) | ✅ | ✅ | ✅ | ✅ |
+| `ru` | Русский (Russian) | ✅ | ✅ | ✅ | ✅ |
 
 Voice dictation additionally supports **19 language codes** (including `nl`, `pl`, `ru`, `ko`, `ar`, `hi`, `uk`, `sv`, `cs`, and `auto`).
 
@@ -308,7 +309,7 @@ cat build.conf
 
 # 4. Build, package, align, and sign the APK
 bash tools/build.sh
-# → Output: out/AgentDeck-3.5.0.apk
+# → Output: out/AgentDeck-3.5.1.apk
 ```
 
 ### Run Automated Tests
@@ -318,7 +319,7 @@ cd deck
 npm test
 ```
 
-The test suite verifies full translation & placeholder parity across all 9 languages (Web UI, Node server, and Android `DeckStrings.java`), `0600` secret persistence & masking, SSRF endpoint validation, scoped per-agent env injection, `safePath()` secret blocking, and CLI argument generation for all agents including **OpenCode** and **Hermes**.
+The test suite verifies full translation & placeholder parity across all 10 languages (Web UI, Node server, and Android `DeckStrings.java`), `0600` secret persistence & masking, SSRF endpoint validation, scoped per-agent env injection, `safePath()` secret blocking, and CLI argument generation for all agents including **OpenCode** and **Hermes**.
 
 ---
 

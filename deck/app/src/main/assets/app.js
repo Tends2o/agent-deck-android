@@ -540,6 +540,7 @@ let micBridgeStreaming = false;
 let liveVoiceStarted = false;
 let termDictStarted = false;
 let serverVoiceState = null;
+let voiceStopCooldownUntil = 0;
 let voiceStartAt = 0;
 let voiceTickTimer = 0;
 let voiceConnectTimer = 0;
@@ -606,8 +607,28 @@ function liveVoicePhaseLabel() {
   return t('dock_rec_live');
 }
 
-function onServerVoiceState(sessionId, voice) {
+function onServerVoiceState(sessionId, voice, voiceError = '') {
   if (!current || sessionId !== current.id) return;
+  const nowMono = typeof performance !== 'undefined' ? performance.now() : Date.now();
+  if (voiceError) {
+    liveVoiceStarted = false;
+    termDictStarted = false;
+    micBridgeStreaming = false;
+    activeVoiceKey = null;
+    serverVoiceState = null;
+    toast(String(voiceError));
+    $('#btn-dict')?.classList.remove('recording');
+    $('#btn-live')?.classList.remove('recording');
+    syncDock();
+    window.DeckChat?.interact?.render?.();
+    return;
+  }
+  if (voice?.active && nowMono < voiceStopCooldownUntil) {
+    return;
+  }
+  if (voice?.active && voice.mode === 'dictating' && voice.phase === 'finishing' && !termDictStarted) {
+    return;
+  }
   const prevActive = !!serverVoiceState?.active;
   serverVoiceState = voice && voice.active ? voice : null;
   if (serverVoiceState?.active) {
@@ -842,6 +863,7 @@ $$('[data-arrow]').forEach(btn => {
 function triggerTermuxVoiceKey(keyName) {
   if (!current) return;
   if (window.Android) Android.haptic();
+  voiceStopCooldownUntil = 0;
   clearTimeout(voiceConnectTimer);
   voiceConnectTimer = 0;
   if (window.Android && (Android.startMicBridge || Android.wakeVoiceBridge)) {
@@ -953,18 +975,36 @@ function stopDictationKeepText() {
   syncDock();
 }
 
-function stopVoiceSession(keyToSend = 'f7') {
+function toggleLiveVoiceMute() {
+  if (!current || current.agent !== 'antigravity') return;
+  if (!isLiveVoiceActive()) return;
+  if (window.Android) Android.haptic();
+  sendKey('f6');
+}
+
+function stopVoiceSession(keyToSend = 'auto') {
   if (!current) return;
   if (window.Android) Android.haptic();
   clearTimeout(voiceConnectTimer);
   voiceConnectTimer = 0;
   clearJsContinuousTimers();
 
+  const wasLive = isLiveVoiceActive() || isLiveVoiceConnecting();
+  const wasTermDict = (activeVoiceKey === 'f5' && (micBridgeStreaming || termDictStarted)) || isServerTermDict();
   const hadMicBridge = !!micBridgeStreaming || !!activeVoiceKey || !!liveVoiceStarted || !!termDictStarted || !!serverVoiceState?.active;
   const hadRecording = !!recording || !!dictKeepListening;
 
+  let resolvedKey = keyToSend;
+  if (resolvedKey === 'auto') {
+    if (wasLive) resolvedKey = 'escape';
+    else if (wasTermDict) resolvedKey = 'f5';
+    else if (hadMicBridge) resolvedKey = 'escape';
+    else resolvedKey = '';
+  }
+
   if (hadMicBridge) {
-    if (keyToSend) sendKey(keyToSend);
+    voiceStopCooldownUntil = (typeof performance !== 'undefined' ? performance.now() : Date.now()) + 1800;
+    if (resolvedKey) sendKey(resolvedKey);
     micBridgeStreaming = false;
     liveVoiceStarted = false;
     termDictStarted = false;
@@ -1004,8 +1044,8 @@ function stopVoiceSession(keyToSend = 'f7') {
     $('#btn-dict')?.classList.remove('recording');
   }
 
-  if (!hadMicBridge && !hadRecording && keyToSend) {
-    sendKey(keyToSend);
+  if (!hadMicBridge && !hadRecording && resolvedKey) {
+    sendKey(resolvedKey);
   }
 
   syncDock();
@@ -1028,14 +1068,18 @@ $('#btn-ctrl-c').onclick = () => {
 function triggerDictation(opts = {}) {
   if (!current) return;
   const forComposer = opts?.target === 'composer' || (!opts?.target && isComposerVoiceTarget());
-  if (micBridgeStreaming || isLiveVoiceActive() || (activeVoiceKey === 'f5' && termDictStarted) || isServerTermDict()) {
-    stopVoiceSession('f7');
+  if ((activeVoiceKey === 'f5' && (micBridgeStreaming || termDictStarted)) || isServerTermDict()) {
+    stopVoiceSession('f5');
     return;
   }
-  if (isLiveVoiceConnecting()) {
+  if (isLiveVoiceActive() || isLiveVoiceConnecting()) {
     stopVoiceSession('escape');
+    return;
   }
-  if (!forComposer && current.agent === 'antigravity') {
+  const sttCfg = serverSettings?.stt || config?.sttConfig;
+  const useCloud = !!(sttCfg?.provider && sttCfg.provider !== 'android-local' && sttCfg.cloudReady)
+    || (config?.stt && config.stt !== 'android-local');
+  if (!forComposer && current.agent === 'antigravity' && !useCloud) {
     triggerTermuxVoiceKey('f5');
     return;
   }
@@ -1067,9 +1111,6 @@ function triggerDictation(opts = {}) {
   dictAccumulated = '';
   dictLastPartial = '';
   dictLastSpeechAt = (typeof performance !== 'undefined' ? performance.now() : Date.now());
-  const sttCfg = serverSettings?.stt || config?.sttConfig;
-  const useCloud = !!(sttCfg?.provider && sttCfg.provider !== 'android-local' && sttCfg.cloudReady)
-    || (config?.stt && config.stt !== 'android-local');
   const mode = useCloud ? 'cloud' : 'local';
   const rawLang = sttCfg?.language || 'auto';
   const langParam = useCloud
@@ -1088,11 +1129,7 @@ function triggerDictation(opts = {}) {
 
 function triggerLiveVoice() {
   if (!current || current.agent !== 'antigravity') return;
-  if (isLiveVoiceActive()) {
-    stopVoiceSession('f7');
-    return;
-  }
-  if (isLiveVoiceConnecting()) {
+  if (isLiveVoiceActive() || isLiveVoiceConnecting()) {
     stopVoiceSession('escape');
     return;
   }
@@ -1107,7 +1144,7 @@ $('#btn-live').onpointerdown = e => e.preventDefault();
 $('#btn-live').onclick = triggerLiveVoice;
 
 $('#btn-stop').onpointerdown = e => e.preventDefault();
-$('#btn-stop').onclick = () => stopVoiceSession('f7');
+$('#btn-stop').onclick = () => stopVoiceSession('auto');
 
 if ($('#btn-rec-esc')) {
   $('#btn-rec-esc').onpointerdown = e => e.preventDefault();
@@ -1234,7 +1271,7 @@ window.deckVoice = (state, value) => {
 
   if (state === 'error' && dictKeepListening && !dictDiscardPending) {
     const errStr = String(value || '');
-    const isSilenceErr = !errStr || /keine sprache|no speech|no se detect[oó] voz|aucune voix|nessuna voce|nenhuma fala|konu[sş]ma alg[ıi]lanmad[ıi]|音声が検出|未检测到语音|timeout|code [678]|\([678]\)/i.test(errStr);
+    const isSilenceErr = !errStr || /keine sprache|no speech|no se detect[oó] voz|aucune voix|nessuna voce|nenhuma fala|konu[sş]ma alg[ıi]lanmad[ıi]|音声が検出|未检测到语音|речь не распознана|timeout|code [678]|\([678]\)/i.test(errStr);
     if (dictLastPartial) {
       dictAccumulated = joinVoiceSegment(dictAccumulated, dictLastPartial);
       dictLastPartial = '';
@@ -1948,7 +1985,7 @@ function openSocket() {
       return;
     }
     if (typeof m.type === 'string' && m.type.startsWith('chat:')) {
-      if (m.type === 'chat:voice') onServerVoiceState(m.id, m.voice || null);
+      if (m.type === 'chat:voice') onServerVoiceState(m.id, m.voice || null, m.error || '');
       else if (m.type === 'chat:init' && 'voice' in m) onServerVoiceState(m.id, m.voice || null);
       window.DeckChat?.onMessage?.(m);
       return;
@@ -4091,7 +4128,8 @@ async function openSettingsModal() {
             </div>
           </label>
           <label class="form-field">${esc(t('stt_model_label'))}
-            <input id="stt-model" value="${esc(stt.model || '')}" placeholder="whisper-1">
+            <input id="stt-model" list="stt-model-list" value="${esc(stt.model || '')}" placeholder="microsoft/mai-transcribe-2.5">
+            <datalist id="stt-model-list"></datalist>
           </label>
           <label class="form-field" id="stt-endpoint-field" ${stt.provider === 'custom' ? '' : 'hidden'}>${esc(t('stt_endpoint_label'))}
             <input id="stt-endpoint" type="url" value="${esc(stt.endpoint || '')}" placeholder="${esc(t('stt_endpoint_placeholder'))}">
@@ -4160,7 +4198,7 @@ async function openSettingsModal() {
         <p class="form-help">${t('conn_local_help', { url: esc(window.DECK_DEFAULT_URL || '127.0.0.1:8805') })}</p>
         <div class="form-actions"><button class="btn accent" type="submit">${esc(t('btn_connect'))}</button></div>
       </form>
-      <p class="form-help">${t('settings_about_line', { version: esc(config?.version || '3.5.0') })}</p>
+      <p class="form-help">${t('settings_about_line', { version: esc(config?.version || '3.5.1') })}</p>
       <div class="menu-list" style="margin-top:10px">
         <button type="button" id="show-all-sessions">${esc(t('btn_show_sessions'))}</button>
         ${window.Android && Android.pinWidget ? `<button type="button" id="pin-widget">${esc(t('btn_pin_widget'))}</button>` : ''}
@@ -4187,7 +4225,11 @@ async function openSettingsModal() {
       if (providerChanged || !modelInput.value) {
         modelInput.value = pInfo.defaultModel || '';
       }
-      modelInput.placeholder = pInfo.defaultModel || 'whisper-1';
+      modelInput.placeholder = pInfo.defaultModel || 'microsoft/mai-transcribe-2.5';
+      const dl = $('#stt-model-list');
+      if (dl) {
+        dl.innerHTML = (Array.isArray(pInfo.models) ? pInfo.models : []).map(m => `<option value="${esc(m)}"></option>`).join('');
+      }
     } else {
       badgeEl.innerHTML = keyBadgeHtml(null);
       clearBtn.hidden = true;
@@ -4568,6 +4610,7 @@ window.DeckApp = {
   copy,
   triggerDictation,
   triggerLiveVoice,
+  toggleLiveVoiceMute,
   stopVoiceSession,
   stopDictationKeepText,
   isLiveVoiceActive,

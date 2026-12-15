@@ -246,7 +246,8 @@ final class Engine {
         boolean needsHeal = changed
             || !new File(prefix(context), "bin/deck-heal").exists()
             || !new File(prefix(context), "bin/deck-browser").exists()
-            || !new File(prefix(context), "libexec/agdeck/preload.sh").exists();
+            || !new File(prefix(context), "libexec/agdeck/preload.sh").exists()
+            || !new File(home(context), ".local/bin/pw-cat").exists();
         if (needsHeal && dstHeal.isFile()) {
             chmod(dstHeal, 0755);
             try {

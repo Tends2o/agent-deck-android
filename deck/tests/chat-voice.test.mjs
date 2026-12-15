@@ -433,33 +433,47 @@ test('app.js routes Antigravity Chat dictation to Android STT (never F5), keeps 
   h.ctx.window.deckVoice('text', 'Versehen');
   assert.ok(!h.log.composerCalls.slice(beforeLate).some(c => c[0] === 'insertDictation' && c[1] === 'text'));
 
-  // 5. Terminal dictation in Antigravity still uses F5 MicBridge
+  // 5. Terminal dictation in Antigravity (local STT) uses F5 MicBridge and stops with F5 (never F7)
   h.setView('terminal');
   h.els.get('btn-dict').click();
   assert.deepEqual(h.log.startMicBridge, ['f5']);
   h.ctx.window.deckVoiceBridgeReady('f5', true);
   assert.deepEqual(h.log.sendKey, ['f5']);
   h.ctx.window.deckMicActive(true);
-  h.ctx.stopVoiceSession('f7');
-  assert.deepEqual(h.log.sendKey, ['f5', 'f7']);
+  h.els.get('btn-stop').click();
+  assert.deepEqual(h.log.sendKey, ['f5', 'f5']);
 
-  // 6. Live Voice in Chat v2 starts F6 MicBridge, hides composer on active, and stops cleanly with F7
+  // Stale in-flight chat:voice active frame right after Stop must NOT re-open dock
+  h.ctx.onServerVoiceState('s-agy', { active: true, mode: 'dictating', phase: 'recording' });
+  assert.equal(h.els.get('dock-recording').hidden, true);
+
+  // 6. Live Voice in Chat v2 starts F6 MicBridge, hides composer on active, and hangs up cleanly with Escape
   h.setView('chat');
   h.ctx.triggerLiveVoice();
   assert.deepEqual(h.log.startMicBridge, ['f5', 'f6']);
   assert.equal(h.ctx.isLiveVoiceConnecting(), true);
   h.ctx.window.deckVoiceBridgeReady('f6', true);
-  assert.deepEqual(h.log.sendKey, ['f5', 'f7', 'f6']);
+  assert.deepEqual(h.log.sendKey, ['f5', 'f5', 'f6']);
   h.ctx.window.deckMicActive(true);
   assert.equal(h.ctx.isLiveVoiceActive(), true);
   assert.equal(h.els.get('chat-composer').hidden, true);
   assert.equal(h.els.get('dock-recording').hidden, false);
   assert.equal(h.els.get('dock-recording').classList.contains('is-live'), true);
 
-  h.ctx.stopVoiceSession('f7');
-  assert.deepEqual(h.log.sendKey, ['f5', 'f7', 'f6', 'f7']);
+  h.els.get('btn-stop').click();
+  assert.deepEqual(h.log.sendKey, ['f5', 'f5', 'f6', 'escape']);
   assert.equal(h.els.get('chat-composer').hidden, false);
   assert.equal(h.els.get('dock-recording').hidden, true);
+
+  // 7. When OpenRouter MAI-Transcribe 2.5 cloud STT is configured, Terminal dictation uses Cloud STT
+  h.setView('terminal');
+  h.ctx.serverSettings.stt = { provider: 'openrouter', language: 'ru', cloudReady: true };
+  h.ctx.config.stt = 'openrouter';
+  const beforeRec = h.log.startRecording.length;
+  h.els.get('btn-dict').click();
+  assert.equal(h.log.startRecording.length, beforeRec + 1);
+  assert.equal(h.log.startRecording[beforeRec].mode, 'cloud');
+  assert.equal(h.log.startRecording[beforeRec].lang, 'ru');
 });
 
 test('Continuous dictation fallback accumulates across pauses and native supportsContinuousVoice delegates to Android', () => {
@@ -543,6 +557,13 @@ test('Live Voice in Chat activates without deckMicActive(true) (PulseAudio), sur
   assert.equal(h.ctx.isLiveVoiceActive(), false);
   assert.equal(h.els.get('dock-recording').hidden, true);
   assert.equal(h.els.get('chat-composer').hidden, false);
+
+  // Server voice error clears state and notifies via toast
+  h.ctx.triggerLiveVoice();
+  h.ctx.window.deckVoiceBridgeReady('f6', true);
+  h.ctx.onServerVoiceState('s-agy', null, 'playback failed: Host is down');
+  assert.equal(h.ctx.isLiveVoiceActive(), false);
+  assert.ok(h.log.toasts.some(m => /playback failed/i.test(m)));
 });
 
 test('chat-interact renders interactive Live Voice card with controls, suppresses overlay, and keeps real approvals visible', () => {
@@ -564,7 +585,7 @@ test('chat-interact renders interactive Live Voice card with controls, suppresse
     voice: { active: true, mode: 'live', phase: 'listening', lines: ['Live voice · f7 to stop'] },
     items: new Map()
   };
-  const calls = { sendKey: [], stopVoice: [] };
+  const calls = { sendKey: [], stopVoice: [], muteToggles: 0 };
   const doc = {
     body: createElement('body', 'body'),
     getElementById: id => elements.get(id) || null,
@@ -593,6 +614,7 @@ test('chat-interact renders interactive Live Voice card with controls, suppresse
     isLiveVoiceActive: () => !!state.voice?.active,
     isLiveVoiceConnecting: () => false,
     sendKey: k => calls.sendKey.push(k),
+    toggleLiveVoiceMute: () => { calls.muteToggles += 1; },
     stopVoiceSession: k => calls.stopVoice.push(k)
   };
   ctx.DeckChat = { isActiveForCurrent: () => true };
@@ -603,7 +625,7 @@ test('chat-interact renders interactive Live Voice card with controls, suppresse
   assert.equal(host.children.length, 1);
   assert.equal(host.children[0].classList.contains('kind-voice'), true);
 
-  // Click Interrupt and Stop buttons on Live Voice card
+  // Click Mute (F6) and Stop (Escape) buttons on Live Voice card
   const findButtons = node => {
     const out = [];
     if (node.tagName === 'BUTTON') out.push(node);
@@ -611,13 +633,13 @@ test('chat-interact renders interactive Live Voice card with controls, suppresse
     return out;
   };
   const voiceBtns = findButtons(host.children[0]);
-  const intBtn = voiceBtns.find(b => /unterbrechen|interrupt/i.test(b.textContent));
+  const muteBtn = voiceBtns.find(b => /stumm|mute/i.test(b.textContent));
   const stopBtn = voiceBtns.find(b => /beenden|stop/i.test(b.textContent));
-  assert.ok(intBtn && stopBtn);
-  intBtn.click();
+  assert.ok(muteBtn && stopBtn);
+  muteBtn.click();
   stopBtn.click();
-  assert.deepEqual(calls.sendKey, ['escape']);
-  assert.deepEqual(calls.stopVoice, ['f7']);
+  assert.equal(calls.muteToggles, 1);
+  assert.deepEqual(calls.stopVoice, ['escape']);
 
   // Real approval card renders alongside Live Voice card
   state.interaction = {

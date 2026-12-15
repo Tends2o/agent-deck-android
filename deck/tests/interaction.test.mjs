@@ -217,32 +217,47 @@ test('parseInteraction suppresses false overlay cards for Antigravity voice/live
   assert.equal(modelOv.kind, 'overlay');
 });
 
-test('parseVoiceState detects Antigravity F6 Live phases, F5 dictation, and ignores ended/idle screens', () => {
+test('parseVoiceState detects Antigravity F6 Live phases, F5 dictation, playback errors, and ignores ended/idle screens', () => {
   const conn = 'Connecting...  esc to cancel\n';
   const cState = parseVoiceState(conn);
   assert.equal(cState?.active, true);
-  assert.equal(cState?.mode, 'live');
+  assert.equal(cState?.mode, 'connecting');
   assert.equal(cState?.phase, 'connecting');
 
-  const live = 'Started voice chat\nLive voice · Listening... · f7 to stop · esc to cancel\n';
-  const lState = parseVoiceState(live);
+  // Real Antigravity CLI 1.5.31 Live status bar (with normal ? for shortcuts footer below)
+  const agyStarting = '>\n● Live 00:00 · starting · f6 mute · esc hang up\n? for shortcuts   Gemini 4 Neon\n';
+  const sState = parseVoiceState(agyStarting);
+  assert.equal(sState?.active, true);
+  assert.equal(sState?.mode, 'live');
+  assert.equal(sState?.phase, 'connecting');
+
+  const agyListening = '>\n● Live 00:03 · listening · f6 mute · esc hang up\n? for shortcuts   Gemini 4 Neon\n';
+  const lState = parseVoiceState(agyListening);
   assert.equal(lState?.active, true);
   assert.equal(lState?.mode, 'live');
   assert.equal(lState?.phase, 'listening');
-  assert.ok(Array.isArray(lState?.lines) && lState.lines.length >= 1);
+  assert.equal(lState?.muted, false);
 
-  const speak = 'Live voice · Speaking...\nPress f7 to stop\n';
-  assert.equal(parseVoiceState(speak)?.phase, 'speaking');
-
-  const muted = 'Live voice · Muted · f7 to stop\n';
-  const mState = parseVoiceState(muted);
+  const agyMuted = '>\n● Live 00:04 · muted · f6 unmute · esc hang up\n? for shortcuts   Gemini 4 Neon\n';
+  const mState = parseVoiceState(agyMuted);
+  assert.equal(mState?.active, true);
+  assert.equal(mState?.mode, 'live');
   assert.equal(mState?.phase, 'muted');
   assert.equal(mState?.muted, true);
 
-  const stopped = 'Started voice chat\nHello there\nStopped voice chat\n> \n? for shortcuts\n';
-  assert.equal(parseVoiceState(stopped), null);
+  const speak = '● Live 00:08 · speaking · f6 mute · esc hang up\n? for shortcuts\n';
+  assert.equal(parseVoiceState(speak)?.phase, 'speaking');
 
-  const dict = '●  Recording  00:04    enter or f5 to insert · esc to discard\n';
+  const stoppedClean = 'Started voice chat\nHello there\nStopped voice chat · 00:05\n> \n? for shortcuts\n';
+  assert.equal(parseVoiceState(stoppedClean), null);
+
+  const stoppedErr = '> /voice\n  ⎿ 🎤 Stopped voice chat · 00:13: playback failed: pw-cat exited unexpectedly: Host is down\n> \n? for shortcuts\n';
+  const errState = parseVoiceState(stoppedErr);
+  assert.equal(errState?.active, false);
+  assert.equal(errState?.phase, 'error');
+  assert.match(errState?.error || '', /playback failed/i);
+
+  const dict = '●  Recording  00:04    enter or f5 to insert · esc to discard\n? for shortcuts\n';
   const dState = parseVoiceState(dict);
   assert.equal(dState?.active, true);
   assert.equal(dState?.mode, 'dictating');

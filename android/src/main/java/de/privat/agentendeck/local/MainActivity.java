@@ -831,6 +831,7 @@ public final class MainActivity extends Activity {
         @JavascriptInterface
         public void stopRecording() {
             MainActivity.this.voiceKeepListening = false;
+            MainActivity.this.voiceCancelling = false;
             if (MainActivity.this.recorder != null) {
                 MainActivity.this.recording = false;
             }
@@ -1320,6 +1321,8 @@ public final class MainActivity extends Activity {
         if (this.recording || this.transcribing) {
             return;
         }
+        this.voiceCancelling = false;
+        this.voiceKeepListening = false;
         try {
             this.recorder = new AudioRecord(6, 16000, 16, 2, Math.max(4096, AudioRecord.getMinBufferSize(16000, 16, 2)));
             if (this.recorder.getState() != 1) {

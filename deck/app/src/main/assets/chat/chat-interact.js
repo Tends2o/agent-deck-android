@@ -268,15 +268,18 @@
     const acts = document.createElement('div');
     acts.className = 'c2-voice-actions';
 
-    const intBtn = document.createElement('button');
-    intBtn.type = 'button';
-    intBtn.className = 'c2-voice-btn';
-    intBtn.textContent = t('live_voice_interrupt');
-    intBtn.onclick = () => {
-      haptic();
-      if (connectingOnly) app().stopVoiceSession?.('escape');
-      else app().sendKey?.('escape');
-    };
+    if (!connectingOnly) {
+      const muteBtn = document.createElement('button');
+      muteBtn.type = 'button';
+      muteBtn.className = 'c2-voice-btn' + (phase === 'muted' ? ' is-muted' : '');
+      muteBtn.textContent = phase === 'muted' ? t('live_voice_unmute') : t('live_voice_mute');
+      muteBtn.onclick = () => {
+        haptic();
+        if (app().toggleLiveVoiceMute) app().toggleLiveVoiceMute();
+        else app().sendKey?.('f6');
+      };
+      acts.appendChild(muteBtn);
+    }
 
     const stopBtn = document.createElement('button');
     stopBtn.type = 'button';
@@ -284,10 +287,10 @@
     stopBtn.textContent = t('live_voice_stop');
     stopBtn.onclick = () => {
       haptic();
-      app().stopVoiceSession?.('f7');
+      app().stopVoiceSession?.('escape');
     };
 
-    acts.append(intBtn, stopBtn);
+    acts.appendChild(stopBtn);
     card.appendChild(acts);
     return card;
   }
