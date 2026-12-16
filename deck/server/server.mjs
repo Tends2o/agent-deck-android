@@ -33,7 +33,7 @@ import { parseInteraction, parseVoiceState, buildAnswerPlan } from './interactio
 
 const RG_BIN = fs.existsSync(path.join(PREFIX, 'bin', 'rg')) ? path.join(PREFIX, 'bin', 'rg') : 'rg';
 
-const VERSION = process.env.DECK_VERSION || '3.5.0';
+const VERSION = process.env.DECK_VERSION || '3.5.2';
 const ROOT = fileURLToPath(new URL('../', import.meta.url));
 const STATE = process.env.DECK_STATE || path.join(ROOT, 'state');
 const PREFIX_PATH = '/agenten-deck';

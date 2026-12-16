@@ -4,7 +4,7 @@
 
 Starte **Antigravity**, **Claude Code**, **Codex**, **Grok**, **OpenCode**, **Hermes Agent** und ein vollwertiges **Linux-Terminal (Bash)** parallel in einer eigenen, selbstheilenden ARM64-Linux-/tmux-Umgebung auf deinem Smartphone — ohne SSH-Server, ohne Cloud-Zwang und ohne fest einprogrammierte API-Keys.
 
-> **⬇ Fertige APK direkt installieren:** [**AgentDeck-3.5.1.apk (ARM64) herunterladen**](https://github.com/Tends2o/agent-deck-android/releases/latest/download/AgentDeck-3.5.1.apk) · [Alle Releases & SHA-256](https://github.com/Tends2o/agent-deck-android/releases/latest)
+> **⬇ Fertige APK direkt installieren:** [**AgentDeck-3.5.2.apk (ARM64) herunterladen**](https://github.com/Tends2o/agent-deck-android/releases/latest/download/AgentDeck-3.5.2.apk) · [Alle Releases & SHA-256](https://github.com/Tends2o/agent-deck-android/releases/latest)
 >
 > Für die ausführliche englische Startseite mit allen 12 Screenshots siehe [README.md](README.md).
 
@@ -43,7 +43,7 @@ Starte **Antigravity**, **Claude Code**, **Codex**, **Grok**, **OpenCode**, **He
 
 ## Schnellstart
 
-1. **Fertige APK herunterladen & installieren** — lade die signierte **`AgentDeck-3.5.1.apk`** direkt aus den [GitHub Releases](https://github.com/Tends2o/agent-deck-android/releases/latest) herunter und installiere sie auf deinem Android-Gerät (Android 8.0+, ARM64; ggf. *Unbekannte Apps installieren* erlauben). Alternativ kannst du die APK auch [selbst bauen](#selbst-bauen--testen).
+1. **Fertige APK herunterladen & installieren** — lade die signierte **`AgentDeck-3.5.2.apk`** direkt aus den [GitHub Releases](https://github.com/Tends2o/agent-deck-android/releases/latest) herunter und installiere sie auf deinem Android-Gerät (Android 8.0+, ARM64; ggf. *Unbekannte Apps installieren* erlauben). Alternativ kannst du die APK auch [selbst bauen](#selbst-bauen--testen).
 2. **App öffnen** — beim ersten Start entpackt Agent Deck automatisch seine eigene Linux-Umgebung und startet den lokalen Hintergrunddienst.
 3. **Agenten installieren** — im integrierten Terminal:
    ```bash
@@ -74,7 +74,7 @@ bash tools/new-keystore.sh
 
 # APK bauen und signieren
 bash tools/build.sh
-# Ausgabe: out/AgentDeck-3.5.1.apk
+# Ausgabe: out/AgentDeck-3.5.2.apk
 
 # Automatisierte Tests ausführen
 cd deck && npm test
