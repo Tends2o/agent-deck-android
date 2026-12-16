@@ -2,7 +2,13 @@
 (function (global) {
   const MAX_MD_CACHE = 500;
   const BOTTOM_STICK_PX = 120;
-  const COMPACT_THRESHOLD_PX = 160;
+  const COMPACT_EXIT_PX = 72;
+  const COMPACT_FLOOR_PX = 8;
+  const COMPACT_HYSTERESIS_PAD = 96;
+  const COMPACT_MIN_ENTER_PX = 240;
+  const COMPACT_LOCK_MS = 320;
+  const COMPACT_DIR_MIN_PX = 6;
+  const DEFAULT_CHROME_DELTA_PX = 110;
 
   const mdCache = new Map();
   let hostEl = null;
@@ -30,6 +36,11 @@
   let wasWorking = false;
   let nearBottom = true;
   let suppressCompactUntil = 0;
+  let lastScrollTop = 0;
+  let hasLastScrollTop = false;
+  let scrollDirAccum = 0;
+  let lastChromeDeltaPx = DEFAULT_CHROME_DELTA_PX;
+  let pinBottomTimer = 0;
 
   function app() {
     return global.DeckApp || {};
@@ -876,6 +887,9 @@
       }
     });
 
+    scrollEl.addEventListener('touchstart', cancelPinBottom, { passive: true });
+    scrollEl.addEventListener('pointerdown', cancelPinBottom, { passive: true });
+    scrollEl.addEventListener('wheel', cancelPinBottom, { passive: true });
     scrollEl.addEventListener('scroll', () => {
       if (scrollRaf) return;
       scrollRaf = requestAnimationFrame(() => {
@@ -906,26 +920,138 @@
     return true;
   }
 
+  function cancelPinBottom() {
+    if (pinBottomTimer) {
+      clearTimeout(pinBottomTimer);
+      pinBottomTimer = 0;
+    }
+  }
+
+  function measureChromeDelta() {
+    if (typeof document === 'undefined' || !document.body) return lastChromeDeltaPx;
+    if (document.body.classList.contains('chat-compact')) return lastChromeDeltaPx;
+    if (document.body.classList.contains('keyboard-open') || document.body.classList.contains('focus-mode')) {
+      return lastChromeDeltaPx;
+    }
+    const headerEl = document.getElementById('header');
+    const stripEl = document.getElementById('session-strip');
+    const headerH = headerEl ? Math.round(headerEl.offsetHeight || 0) : 0;
+    const stripH = stripEl ? Math.round(stripEl.offsetHeight || 0) : 0;
+    if (headerH > 0 || stripH > 0) {
+      if (document.documentElement?.style?.setProperty) {
+        if (headerH > 0) document.documentElement.style.setProperty('--c2-header-h', `${headerH}px`);
+        document.documentElement.style.setProperty('--c2-strip-h', `${stripH}px`);
+      }
+      // Account for .workspace-head padding (~6-10px) + .view-tabs button height (~6-8px)
+      lastChromeDeltaPx = Math.max(60, headerH + stripH + 18);
+    }
+    return lastChromeDeltaPx;
+  }
+
+  function setCompact(next, { force = false, immediate = false, lockMs = COMPACT_LOCK_MS } = {}) {
+    if (typeof document === 'undefined' || !document.body) return false;
+    const want = !!next;
+    const cur = document.body.classList.contains('chat-compact');
+    if (want === cur) return false;
+    const now = Date.now();
+    if (!force && now < suppressCompactUntil) return false;
+
+    if (want) {
+      measureChromeDelta();
+    }
+
+    if (immediate) {
+      document.body.classList.add('chat-compact-instant');
+    }
+    document.body.classList.toggle('chat-compact', want);
+    suppressCompactUntil = now + (immediate ? 80 : lockMs);
+    scrollDirAccum = 0;
+
+    if (immediate) {
+      if (scrollEl) void scrollEl.offsetHeight;
+      if (typeof requestAnimationFrame === 'function') {
+        requestAnimationFrame(() => document.body.classList.remove('chat-compact-instant'));
+      } else {
+        document.body.classList.remove('chat-compact-instant');
+      }
+    }
+    return true;
+  }
+
+  function onComposerBlur() {
+    if (!visible || !scrollEl) return;
+    if (document.body.classList.contains('keyboard-open') || document.body.classList.contains('focus-mode')) return;
+    const maxScroll = Math.max(0, scrollEl.scrollHeight - scrollEl.clientHeight);
+    const distFromBottom = Math.max(0, maxScroll - scrollEl.scrollTop);
+    if (maxScroll <= 40 || distFromBottom <= COMPACT_EXIT_PX) {
+      setCompact(false, { force: true });
+    }
+  }
+
   function isAtBottom() {
     if (!scrollEl) return true;
     return (scrollEl.scrollHeight - scrollEl.scrollTop - scrollEl.clientHeight) <= BOTTOM_STICK_PX;
   }
 
-  function scrollToBottom(smooth = false) {
+  function scrollToBottom(smooth = false, opts = {}) {
     if (!scrollEl) return;
-    suppressCompactUntil = Date.now() + 260;
-    document.body.classList.remove('chat-compact');
+    cancelPinBottom();
+    const wasCompact = document.body.classList.contains('chat-compact');
+    const immediate = !!opts.immediate;
+    if (immediate) {
+      document.body.classList.add('chat-compact-instant');
+      document.body.classList.remove('chat-compact');
+      void scrollEl.offsetHeight;
+      if (typeof requestAnimationFrame === 'function') {
+        requestAnimationFrame(() => document.body.classList.remove('chat-compact-instant'));
+      } else {
+        document.body.classList.remove('chat-compact-instant');
+      }
+    } else if (wasCompact) {
+      setCompact(false, { force: true, immediate: false, lockMs: Math.max(COMPACT_LOCK_MS, 340) });
+    }
+    suppressCompactUntil = Math.max(suppressCompactUntil, Date.now() + 340);
     if (smooth && typeof scrollEl.scrollTo === 'function') {
       scrollEl.scrollTo({ top: scrollEl.scrollHeight, behavior: 'smooth' });
     } else {
       scrollEl.scrollTop = scrollEl.scrollHeight;
     }
+    lastScrollTop = scrollEl.scrollTop;
+    hasLastScrollTop = true;
+    scrollDirAccum = 0;
     nearBottom = true;
+
+    if (wasCompact && !immediate) {
+      pinBottomTimer = setTimeout(() => {
+        pinBottomTimer = 0;
+        if (!scrollEl || !visible || !nearBottom) return;
+        if (smooth && typeof scrollEl.scrollTo === 'function') {
+          scrollEl.scrollTo({ top: scrollEl.scrollHeight, behavior: 'smooth' });
+        } else {
+          scrollEl.scrollTop = scrollEl.scrollHeight;
+        }
+        lastScrollTop = scrollEl.scrollTop;
+      }, 240);
+    }
   }
 
   function handleScroll() {
     if (!scrollEl || !visible) return;
-    const distFromBottom = scrollEl.scrollHeight - scrollEl.scrollTop - scrollEl.clientHeight;
+    const curTop = scrollEl.scrollTop;
+    const maxScroll = Math.max(0, scrollEl.scrollHeight - scrollEl.clientHeight);
+    const distFromBottom = Math.max(0, maxScroll - curTop);
+
+    const dy = hasLastScrollTop ? (curTop - lastScrollTop) : 0;
+    lastScrollTop = curTop;
+    hasLastScrollTop = true;
+    if (dy !== 0) {
+      if ((dy > 0 && scrollDirAccum < 0) || (dy < 0 && scrollDirAccum > 0)) {
+        scrollDirAccum = dy;
+      } else {
+        scrollDirAccum += dy;
+      }
+    }
+
     nearBottom = distFromBottom <= BOTTOM_STICK_PX;
 
     if (nearBottom) {
@@ -934,12 +1060,31 @@
         st.unreadCount = 0;
         if (jumpNewBtn) jumpNewBtn.hidden = true;
       }
-      document.body.classList.remove('chat-compact');
-    } else if (Date.now() > suppressCompactUntil && distFromBottom > COMPACT_THRESHOLD_PX && scrollEl.scrollTop > 24 && scrollEl.scrollHeight > scrollEl.clientHeight + 180) {
-      document.body.classList.add('chat-compact');
     }
 
-    if (scrollEl.scrollTop <= 28 && scrollEl.scrollHeight > scrollEl.clientHeight + 40) {
+    const now = Date.now();
+    const isCompact = document.body.classList.contains('chat-compact');
+    if (now >= suppressCompactUntil) {
+      if (isCompact) {
+        if (distFromBottom <= COMPACT_FLOOR_PX || (distFromBottom <= COMPACT_EXIT_PX && scrollDirAccum >= COMPACT_DIR_MIN_PX)) {
+          setCompact(false);
+        }
+      } else {
+        const chromeDelta = measureChromeDelta();
+        const enterPx = Math.max(COMPACT_MIN_ENTER_PX, COMPACT_EXIT_PX + chromeDelta + COMPACT_HYSTERESIS_PAD);
+        const minOverflow = enterPx + 64;
+        if (
+          scrollDirAccum <= -COMPACT_DIR_MIN_PX &&
+          distFromBottom >= enterPx &&
+          curTop > 24 &&
+          maxScroll >= minOverflow
+        ) {
+          setCompact(true);
+        }
+      }
+    }
+
+    if (curTop <= 28 && maxScroll > 40) {
       const st = store().get(activeSessionId);
       if (st && st.hasMore && !st.loadingMore) triggerLoadOlder();
     }
@@ -1364,10 +1509,13 @@
     }
 
     if (initialOpen) {
-      scrollToBottom(false);
+      scrollToBottom(false, { immediate: true });
     } else if (preserveAnchor) {
       const delta = scrollEl.scrollHeight - prevHeight;
       scrollEl.scrollTop = prevTop + delta;
+      lastScrollTop = scrollEl.scrollTop;
+      hasLastScrollTop = true;
+      scrollDirAccum = 0;
     } else if (stickBottom) {
       scrollToBottom(false);
       st.unreadCount = 0;
@@ -1403,6 +1551,9 @@
   }
 
   function open(session) {
+    cancelPinBottom();
+    hasLastScrollTop = false;
+    scrollDirAccum = 0;
     activeSessionId = session?.id || null;
     syncHostVisibility();
     if (!session || !isActiveForCurrent()) {
@@ -1451,6 +1602,9 @@
     visible = !!isVis;
     syncHostVisibility();
     if (!visible) {
+      cancelPinBottom();
+      hasLastScrollTop = false;
+      scrollDirAccum = 0;
       global.DeckChat?.interact?.closeDrawer?.();
     }
     if (visible && activeSessionId && isActiveForCurrent()) {
@@ -1676,6 +1830,8 @@
     isDrawerOpen: () => !!global.DeckChat?.interact?.isDrawerOpen?.(),
     render: () => renderActive(),
     renderOutbox: renderOutboxSectionAndScroll,
+    setCompact,
+    onComposerBlur,
     scrollToBottom,
     scrollToItem
   });

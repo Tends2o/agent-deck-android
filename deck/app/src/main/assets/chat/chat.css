@@ -71,29 +71,104 @@ html[data-theme="light"] #chat2 {
   top: 0;
   position: relative;
   flex: none;
+  backdrop-filter: none;
+  -webkit-backdrop-filter: none;
 }
 
 body.chat-v2.view-chat #artifact-tray {
   display: none !important;
 }
 
-/* Compact header while browsing history or composing (180ms transition) */
-#header, #session-strip, .workspace-head {
-  transition: opacity 180ms ease, padding 180ms ease;
+/* Smooth compact header while browsing chat history (no display:none snap or blur thrash) */
+body.chat-v2.view-chat {
+  --c2-chrome-dur: 220ms;
+  --c2-chrome-ease: cubic-bezier(0.22, 1, 0.36, 1);
 }
-body.chat-compact #header,
-body.chat-compact #session-strip,
+body.chat-v2.view-chat #header {
+  margin-top: 0;
+  opacity: 1;
+  backdrop-filter: none;
+  -webkit-backdrop-filter: none;
+}
+body.chat-v2.view-chat .workspace-head {
+  position: relative;
+  z-index: 2;
+  background: var(--bg);
+}
+body.chat-v2.view-chat #session-strip {
+  position: relative;
+  z-index: 1;
+  margin-top: 0;
+  opacity: 1;
+}
+body.chat-v2.view-chat .view-tabs {
+  position: relative;
+  z-index: 2;
+  background: var(--bg);
+}
+body.chat-v2.view-chat:not(.keyboard-open):not(.focus-mode):not(.chat-compact-instant) #header {
+  transition: margin-top var(--c2-chrome-dur) var(--c2-chrome-ease),
+              opacity 160ms ease,
+              visibility 0s linear 0s;
+}
+body.chat-v2.view-chat:not(.keyboard-open):not(.focus-mode):not(.chat-compact-instant) #session-strip {
+  transition: margin-top var(--c2-chrome-dur) var(--c2-chrome-ease),
+              opacity 150ms ease,
+              visibility 0s linear 0s;
+}
+body.chat-v2.view-chat:not(.keyboard-open):not(.focus-mode):not(.chat-compact-instant) .workspace-head {
+  transition: padding-top var(--c2-chrome-dur) var(--c2-chrome-ease),
+              padding-bottom var(--c2-chrome-dur) var(--c2-chrome-ease);
+}
+body.chat-v2.view-chat:not(.keyboard-open):not(.focus-mode):not(.chat-compact-instant) .view-tabs button {
+  transition: background-color 140ms ease,
+              border-color 140ms ease,
+              color 140ms ease,
+              transform 120ms ease,
+              opacity 140ms ease,
+              min-height var(--c2-chrome-dur) var(--c2-chrome-ease),
+              padding-top var(--c2-chrome-dur) var(--c2-chrome-ease),
+              padding-bottom var(--c2-chrome-dur) var(--c2-chrome-ease);
+}
+body.chat-v2.view-chat.chat-compact:not(.keyboard-open):not(.focus-mode) #header {
+  margin-top: calc(var(--c2-header-h, 50px) * -1);
+  opacity: 0;
+  visibility: hidden;
+  pointer-events: none;
+}
+body.chat-v2.view-chat.chat-compact:not(.keyboard-open):not(.focus-mode) #session-strip {
+  margin-top: calc(var(--c2-strip-h, 34px) * -1);
+  opacity: 0;
+  visibility: hidden;
+  pointer-events: none;
+}
+body.chat-v2.view-chat.chat-compact:not(.keyboard-open):not(.focus-mode):not(.chat-compact-instant) #header {
+  transition: margin-top var(--c2-chrome-dur) var(--c2-chrome-ease),
+              opacity 130ms ease,
+              visibility 0s linear var(--c2-chrome-dur);
+}
+body.chat-v2.view-chat.chat-compact:not(.keyboard-open):not(.focus-mode):not(.chat-compact-instant) #session-strip {
+  transition: margin-top var(--c2-chrome-dur) var(--c2-chrome-ease),
+              opacity 120ms ease,
+              visibility 0s linear var(--c2-chrome-dur);
+}
+body.chat-compact-instant #header,
+body.chat-compact-instant #session-strip,
+body.chat-compact-instant .workspace-head,
+body.chat-compact-instant .view-tabs button {
+  transition: none !important;
+}
 body.chat-compact #artifact-tray {
   display: none !important;
 }
-body.chat-compact .workspace-head {
+body.chat-v2.view-chat.chat-compact:not(.keyboard-open):not(.focus-mode) .workspace-head {
   padding-top: 4px;
   padding-bottom: 4px;
 }
-body.chat-compact .view-tabs button {
+body.chat-v2.view-chat.chat-compact:not(.keyboard-open):not(.focus-mode) .view-tabs button {
   min-height: 32px;
-  padding: 5px 10px;
-  font-size: 12px;
+  padding-top: 5px;
+  padding-bottom: 5px;
 }
 
 .chat-search-nav {
@@ -2465,7 +2540,7 @@ html[data-theme="light"] .c2-comp-live.recording {
 }
 
 @media (prefers-reduced-motion: reduce) {
-  #header, #session-strip, .workspace-head,
+  #header, #session-strip, .workspace-head, .view-tabs button,
   .c2-group-anim, .c2-group-chev {
     transition: none !important;
   }

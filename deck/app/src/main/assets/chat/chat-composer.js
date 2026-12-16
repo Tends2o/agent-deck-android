@@ -629,11 +629,15 @@
     };
 
     inputEl.addEventListener('focus', () => {
-      document.body.classList.add('chat-compact');
+      if (global.DeckChat?.setCompact) global.DeckChat.setCompact(true, { force: true });
+      else document.body.classList.add('chat-compact');
     });
     inputEl.addEventListener('blur', () => {
       setTimeout(() => {
-        if (!popEl?.contains(document.activeElement)) closePop();
+        if (!popEl?.contains(document.activeElement)) {
+          closePop();
+          if (document.activeElement !== inputEl) global.DeckChat?.onComposerBlur?.();
+        }
       }, 160);
     });
     inputEl.addEventListener('input', () => {
