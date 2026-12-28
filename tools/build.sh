@@ -63,6 +63,8 @@ step "Quellen bereitstellen ($APP_ID)"
 cp -r "$PRJ/android/src/main" "$B/stage/android"
 cp -r "$PRJ/deck" "$B/stage/deck"
 rm -rf "$B/stage/deck/state" "$B/stage/deck/.version"
+# Typdateien, die Claude Code beim Bearbeiten der Erweiterung ablegt: nur für den Editor, nicht fürs Paket
+rm -rf "$B/stage/deck/server/claude-plugin/.claude-plugin/types"
 if [ -d "$PRJ/robust" ]; then
   cp -r "$PRJ/robust" "$B/stage/deck/robust"
 fi
