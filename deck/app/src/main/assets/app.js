@@ -11,6 +11,7 @@ const A = {
   grok:        { name: 'Grok',        short: 'GK', alias: 'gk', index: '04', vendor: 'xAI',           tagline: 'xAI Grok Build TUI',         color: '#F43F5E' },
   opencode:    { name: 'OpenCode',    short: 'OC', alias: 'oc', index: '05', vendor: 'OpenCode',      tagline: 'OpenCode Coding Harness',    color: '#A78BFA', usage: false },
   hermes:      { name: 'Hermes',      short: 'HM', alias: 'hm', index: '06', vendor: 'Nous Research', tagline: 'Nous Research Hermes Agent', color: '#F59E0B', usage: false },
+  local:       { name: 'Local',       short: 'LO', alias: 'lo', index: '08', vendor: 'On this phone', tagline: 'Models on this phone',       color: '#38BDF8', usage: false },
   shell:       { name: 'Terminal',    short: 'SH', alias: 'sh', index: '07', vendor: 'Linux',         tagline: 'Linux Terminal (bash)',      color: '#A3E635', usage: false }
 };
 
@@ -139,10 +140,11 @@ window.__deckPerf = perfHud;
 
 let sessions = [], config = null, current = null, view = 'terminal', filter = 'all', list = 'active';
 let online = false, ws = null, wsReady = false, retryTimer = null, browsePath = null;
-let chatData = null, chatOlder = [], chatBefore = null, chatSignature = '', recording = false;
+let chatData = null, chatOlder = [], chatBefore = null, chatSignature = '';
 let projects = [], fontSize = Number(localStorage.getItem('deck-font') || (innerWidth < 700 ? 11.5 : 13));
 let blobURLs = new Map(), chatBlobURLs = new Map(), transientBlobURLs = [], polling = false, filesBusy = false;
 const CLIENT_ASSET_VERSION = document.querySelector('meta[name="deck-asset"]')?.content || '';
+const NATIVE_STT = 'claude-code', PHONE_STT = 'phone';
 let reloadScheduled = false;
 let lastSessionsRefreshAt = 0;
 
@@ -168,19 +170,31 @@ const uiPrefs = {
   enterSend: VALID_ENTER_SEND.has(rawEnterSend) ? rawEnterSend : 'hardware',
   viewBySession: loadViewBySession()
 };
+function setMotion(next) {
+  DeckMotion.configure(next);
+  localStorage.setItem('deck-motion', JSON.stringify(DeckMotion.prefs));
+}
+try { DeckMotion.configure(JSON.parse(localStorage.getItem('deck-motion') || '{}') || {}); } catch {}
+
+const storedPrefs = new Map();
+function store(key, value) {
+  if (storedPrefs.get(key) === value) return;
+  storedPrefs.set(key, value);
+  localStorage.setItem(key, value);
+}
 function saveUiPrefs() {
-  localStorage.setItem('deck-theme', uiPrefs.theme);
-  localStorage.setItem('deck-quickstart', uiPrefs.quickStart ? '1' : '0');
-  localStorage.setItem('deck-gestures', uiPrefs.gestures ? '1' : '0');
-  localStorage.setItem('deck-popups', uiPrefs.popups ? '1' : '0');
-  localStorage.setItem('deck-extra-keys', uiPrefs.extraKeys ? '1' : '0');
-  localStorage.setItem('deck-chat-steps', uiPrefs.chatSteps ? '1' : '0');
-  localStorage.setItem('deck-chat-v2', uiPrefs.chatV2 ? '1' : '0');
-  localStorage.setItem('deck-chat-font-size', String(uiPrefs.chatFontSize || 15));
-  localStorage.setItem('deck-enter-send', uiPrefs.enterSend || 'hardware');
-  const entries = Object.entries(uiPrefs.viewBySession || {}).slice(-60);
-  uiPrefs.viewBySession = Object.fromEntries(entries);
-  localStorage.setItem('deck-view-by-session', JSON.stringify(uiPrefs.viewBySession));
+  const flag = v => (v ? '1' : '0');
+  store('deck-theme', uiPrefs.theme);
+  store('deck-quickstart', flag(uiPrefs.quickStart));
+  store('deck-gestures', flag(uiPrefs.gestures));
+  store('deck-popups', flag(uiPrefs.popups));
+  store('deck-extra-keys', flag(uiPrefs.extraKeys));
+  store('deck-chat-steps', flag(uiPrefs.chatSteps));
+  store('deck-chat-v2', flag(uiPrefs.chatV2));
+  store('deck-chat-font-size', String(uiPrefs.chatFontSize || 15));
+  store('deck-enter-send', uiPrefs.enterSend || 'hardware');
+  uiPrefs.viewBySession = Object.fromEntries(Object.entries(uiPrefs.viewBySession || {}).slice(-60));
+  store('deck-view-by-session', JSON.stringify(uiPrefs.viewBySession));
 }
 function syncChatV2Mode() {
   document.body.classList.toggle('chat-v2', !!uiPrefs.chatV2);
@@ -286,8 +300,17 @@ const dt = new DeckTerm(term, $('#dterm'), {
   }
 });
 
+/** Im eigenen Terminal liegt xterm unsichtbar darunter und liest nur mit – zeichnen muss es dann nicht. */
+function pauseClassic(on) {
+  const rs = term._core?._renderService;
+  if (typeof rs?._handleIntersectionChange !== 'function') return;
+  if (on) { rs._observerDisposable?.dispose?.(); rs._handleIntersectionChange({ isIntersecting: false, intersectionRatio: 0 }); }
+  else { rs._handleIntersectionChange({ isIntersecting: true, intersectionRatio: 1 }); term.refresh(0, term.rows - 1); }
+}
+
 function applyTermStyle() {
   const smart = termStyle === 'smart';
+  pauseClassic(smart);
   $('#dterm').hidden = !smart;
   $('#terminal').classList.toggle('engine', smart);
   $('#terminal-view').classList.toggle('smart', smart);
@@ -395,15 +418,28 @@ function shortPath(p) {
   return s;
 }
 
-function toast(msg, onClick = null) {
-  const el = $('#toast');
-  el.textContent = msg;
-  el.onclick = typeof onClick === 'function' ? () => { el.classList.remove('visible'); el.onclick = null; el.style.pointerEvents = ''; onClick(); } : null;
-  el.style.pointerEvents = typeof onClick === 'function' ? 'auto' : '';
+/** opts: Funktion (Antippen) oder { action, onAction, detail, sticky }. */
+function toast(msg, opts = null) {
+  const el = $('#toast'), o = typeof opts === 'function' ? { onTap: opts } : (opts || {});
+  const hide = () => { clearTimeout(toast.timer); el.classList.remove('visible', 'is-live'); el.onclick = null; };
+  const part = (tag, cls, text, onclick) => {
+    const n = document.createElement(tag);
+    n.className = cls;
+    n.textContent = text;
+    if (onclick) { n.type = 'button'; n.onclick = ev => { ev.stopPropagation(); hide(); onclick(); }; }
+    return n;
+  };
+  el.replaceChildren(part('span', 'toast-msg', String(msg ?? '')));
+  if (o.detail) el.append(part('span', 'toast-detail', o.detail));
+  if (o.action) el.append(part('button', 'toast-btn', o.action, () => o.onAction?.()));
+  if (o.sticky) { const x = part('button', 'toast-x', '×', () => o.onDismiss?.()); x.setAttribute('aria-label', t('popup_close')); el.append(x); }
+  el.onclick = o.onTap ? () => { hide(); o.onTap(); } : null;
+  el.classList.toggle('is-live', !!(o.onTap || o.action || o.sticky));
   el.classList.add('visible');
   clearTimeout(toast.timer);
-  toast.timer = setTimeout(() => { el.classList.remove('visible'); el.onclick = null; el.style.pointerEvents = ''; }, onClick ? 8000 : 3600);
+  if (!o.sticky) toast.timer = setTimeout(hide, o.onTap || o.action ? 8000 : 3600);
 }
+DeckNav.toast($('#toast'), () => { clearTimeout(toast.timer); $('#toast').classList.remove('visible', 'is-live'); });
 function error(e) { toast(e.message || String(e)); }
 
 async function api(p, options = {}) {
@@ -452,17 +488,81 @@ function avatar(agent, extra = '') {
   return `<span class="avatar ${extra}" style="--a:${a.color}">${agentIcon(agent)}</span>`;
 }
 
-function modal(title, html) {
+// --- Blatt ---------------------------------------------------------------------------------------------
+// Auf dem Telefon kommt jedes Fenster von unten, folgt dem Finger und lässt sich jederzeit wegwischen oder
+// wieder einfangen. Auf breiten Schirmen bleibt es ein Fenster in der Mitte.
+const sheet = (() => {
+  const M = window.DeckMotion;
+  const dlg = $('#modal'), body = $('#modal-body'), head = dlg.querySelector('.modal-head');
+  const narrow = () => window.innerWidth <= 700;
+  let height = 0, start = 0, closing = false;
+  const y = M.spring({ preset: 'settle', onUpdate: v => {
+    dlg.style.transform = v > 0.3 ? `translate3d(0, ${v.toFixed(1)}px, 0)` : v < -0.3 ? `translate3d(0, ${v.toFixed(1)}px, 0)` : '';
+    dlg.style.setProperty('--sheet', M.clamp(1 - v / (height || 1), 0, 1).toFixed(3));
+  } });
+  const leave = () => { dlg.removeAttribute('open'); dlg.classList.remove('leaving'); dlg.style.transform = ''; closing = false; };
+  function open() {
+    if (dlg.open && !closing) return;
+    const from = closing ? y.x : null;                 // mitten im Gehen wieder gebraucht: dort weitermachen
+    if (closing) { y.stop(); leave(); }
+    dlg.showModal();
+    body.scrollTop = 0;
+    if (!narrow()) { y.set(0); return; }
+    height = dlg.offsetHeight || 400;
+    y.set(from ?? height);
+    y.to(0, { onRest: null });
+  }
+  function close(velocity) {
+    if (!dlg.open || closing) return;
+    if (!narrow()) { dlg.close(); return; }
+    height = dlg.offsetHeight || height;
+    const kind = dlg.className, at = y.x;
+    dlg.close();
+    // Ab hier ist die App wieder bedienbar (Fokus, Tippen); das Blatt gleitet nur noch hinaus.
+    closing = true;
+    dlg.className = kind;
+    dlg.classList.add('leaving');
+    dlg.setAttribute('open', '');
+    y.set(at);
+    y.to(height + 12, { velocity, onRest: () => { leave(); dlg.className = ''; } });
+  }
+  const drag = {
+    axis: 'y', slop: 8, ratio: 1.2, isMoving: () => y.moving,
+    canStart: e => narrow() && !closing && !e.target.closest('input,textarea,select,[data-no-drag]'),
+    onStart: () => { height = dlg.offsetHeight; start = y.grab(); },
+    onMove: ({ dy }) => { const at = start + dy; y.set(at < 0 ? -M.rubber(-at, 60) : at); },
+    onEnd: ({ vy, cancelled }) => {
+      if (!cancelled && (M.project(y.x, vy) > height * 0.4 || vy > 900)) { M.haptic('click'); close(vy); }
+      else y.to(0, { velocity: vy, onRest: null });
+    }
+  };
+  M.pan(head, drag);
+  M.pan(body, { ...drag, shouldWin: ({ dy, target }) => {
+    if (dy <= 0) return false;                                   // nach oben wird gescrollt
+    for (let el = target; el && el !== dlg; el = el.parentElement) if (el.scrollTop > 0) return false;
+    return !window.getSelection?.()?.toString();
+  } });
+  dlg.addEventListener('cancel', e => { if (narrow()) { e.preventDefault(); close(); } });
+  dlg.addEventListener('close', () => {
+    if (closing) return;                                 // das Ereignis kommt verspätet, das Blatt gleitet schon
+    dlg.style.transform = '';
+    dlg.className = '';
+    syncNativeBrowserLayout();
+  });
+  return { open, close, get isOpen() { return dlg.open && !closing; } };
+})();
+
+function modal(title, html, { kind = '' } = {}) {
   $('#modal-title').textContent = title;
   $('#modal-body').innerHTML = html;
-  if (!$('#modal').open) $('#modal').showModal();
+  sheet.open();
+  $('#modal').className = kind;
   syncNativeBrowserLayout();
 }
 function closeModal() {
-  $('#modal').close();
+  sheet.close();
   syncNativeBrowserLayout();
 }
-$('#modal').addEventListener('close', () => syncNativeBrowserLayout());
 $('#modal-close').onclick = closeModal;
 $('#modal').addEventListener('click', e => {
   if (e.target === $('#modal')) {
@@ -475,7 +575,7 @@ async function pasteText(text, enter = false) {
   if (!current || !text) return;
   try {
     await post(sid() + '/paste', { text, enter });
-    if (window.Android) Android.haptic();
+    DeckMotion.haptic('click');
   } catch (e) { error(e); }
 }
 
@@ -526,145 +626,136 @@ function setFocusMode(on) {
   requestAnimationFrame(() => syncTerminal(true));
 }
 $('#term-focus').onclick = () => {
-  if (window.Android) Android.haptic();
+  DeckMotion.haptic('click');
   setFocusMode(!focusMode);
 };
 $('#focus-exit').onclick = () => {
-  if (window.Android) Android.haptic();
+  DeckMotion.haptic('click');
   setFocusMode(false);
 };
 
-// --- 1-Row Industrial Editorial Command Dock, Key-Deck & Morphing Voice Bar ---
-let activeVoiceKey = null;
-let micBridgeStreaming = false;
-let liveVoiceStarted = false;
-let termDictStarted = false;
-let serverVoiceState = null;
-let voiceStopCooldownUntil = 0;
-let voiceStartAt = 0;
-let voiceTickTimer = 0;
-let voiceConnectTimer = 0;
-let dictVoiceTarget = null; // 'composer' | 'terminal' | null
-let dictDiscardPending = false;
-let dictKeepListening = false;
-let dictLocalMode = 'local';
-let dictLocalLang = 'en-US';
-let dictAccumulated = '';
-let dictLastPartial = '';
-let dictLastSpeechAt = 0;
-let dictRestartTimer = 0;
-let dictStopFallbackTimer = 0;
+// --- Befehlsleiste, Tastenfeld, Sprechleiste -------------------------------------------------------
+// Diktieren: voice.js. Hier bleibt nur das Live-Gespräch mit Antigravity (Taste F6 im Programm selbst).
+const VOICE_LIVE_WAIT_MS = 10000;
+let serverVoiceState = null;     // { active, mode:'live'|'dictating', phase, startedAt, lines } aus der Sitzung
+let liveAsked = 0;               // Zeitpunkt des Tippens, bis die Sitzung das Gespräch bestätigt
+let liveGranted = false;         // wartet nur noch auf die Mikrofon-Berechtigung
+let liveStopUntil = 0;
+let liveTimer = 0;
+let voiceClock = 0;
 
-function joinVoiceSegment(base, add) {
-  const a = String(base || '').trim();
-  const b = String(add || '').trim();
-  if (!a) return b;
-  if (!b) return a;
-  if (/^[.,!?;:)\]}]/.test(b)) return a + b;
-  return a + ' ' + b;
-}
-
-function formatVoiceTime(ms) {
-  const sec = Math.max(0, Math.floor(ms / 1000));
-  return String(Math.floor(sec / 60)).padStart(2, '0') + ':' + String(sec % 60).padStart(2, '0');
-}
-
-function updateVoiceTimer() {
-  const el = $('#rec-timer');
-  if (el && voiceStartAt) el.textContent = formatVoiceTime(Date.now() - voiceStartAt);
-}
-
-function isServerLiveVoice() {
-  return !!(serverVoiceState?.active && serverVoiceState.mode === 'live');
-}
-
-function isServerTermDict() {
-  return !!(serverVoiceState?.active && serverVoiceState.mode === 'dictating');
-}
-
-function isComposerVoiceTarget() {
-  return !!(view === 'chat' && uiPrefs.chatV2 && window.DeckChat?.isActiveForCurrent?.() && window.DeckChat?.composer);
-}
-
-function isLiveVoiceActive() {
-  return !!((micBridgeStreaming && activeVoiceKey === 'f6') || isServerLiveVoice() || (activeVoiceKey === 'f6' && liveVoiceStarted));
-}
-
-function isLiveVoiceConnecting() {
-  return !!((activeVoiceKey === 'f6' && !liveVoiceStarted && !micBridgeStreaming && !isServerLiveVoice()) || (isServerLiveVoice() && serverVoiceState.phase === 'connecting'));
-}
-
-function isVoiceActive() {
-  return !!recording || !!dictKeepListening || !!micBridgeStreaming || isLiveVoiceActive() || isLiveVoiceConnecting() || (activeVoiceKey === 'f5' && termDictStarted) || isServerTermDict();
-}
+const monoNow = () => (typeof performance !== 'undefined' ? performance.now() : Date.now());
+function isServerLiveVoice() { return !!(serverVoiceState?.active && serverVoiceState.mode === 'live'); }
+function isLiveVoiceActive() { return isServerLiveVoice() && serverVoiceState.phase !== 'connecting'; }
+function isLiveVoiceConnecting() { return !!liveAsked || (isServerLiveVoice() && serverVoiceState.phase === 'connecting'); }
 
 function liveVoicePhaseLabel() {
-  const phase = serverVoiceState?.active && serverVoiceState.mode === 'live' ? serverVoiceState.phase : (isLiveVoiceConnecting() ? 'connecting' : 'active');
-  if (phase === 'connecting') return t('live_voice_connecting');
-  if (phase === 'listening') return t('live_voice_listening');
-  if (phase === 'speaking') return t('live_voice_speaking');
-  if (phase === 'muted') return t('live_voice_muted');
-  return t('dock_rec_live');
+  if (isLiveVoiceConnecting()) return t('live_voice_connecting');
+  const key = { listening: 'live_voice_listening', speaking: 'live_voice_speaking', muted: 'live_voice_muted' }[serverVoiceState?.phase];
+  return t(key || 'dock_rec_live');
 }
 
-function onServerVoiceState(sessionId, voice, voiceError = '') {
-  if (!current || sessionId !== current.id) return;
-  const nowMono = typeof performance !== 'undefined' ? performance.now() : Date.now();
-  if (voiceError) {
-    liveVoiceStarted = false;
-    termDictStarted = false;
-    micBridgeStreaming = false;
-    activeVoiceKey = null;
-    serverVoiceState = null;
-    toast(String(voiceError));
-    $('#btn-dict')?.classList.remove('recording');
-    $('#btn-live')?.classList.remove('recording');
-    syncDock();
-    window.DeckChat?.interact?.render?.();
-    return;
-  }
-  if (voice?.active && nowMono < voiceStopCooldownUntil) {
-    return;
-  }
-  if (voice?.active && voice.mode === 'dictating' && voice.phase === 'finishing' && !termDictStarted) {
-    return;
-  }
-  const prevActive = !!serverVoiceState?.active;
-  serverVoiceState = voice && voice.active ? voice : null;
-  if (serverVoiceState?.active) {
-    clearTimeout(voiceConnectTimer);
-    voiceConnectTimer = 0;
-    if (serverVoiceState.mode === 'live') {
-      activeVoiceKey = 'f6';
-      liveVoiceStarted = true;
-    } else if (serverVoiceState.mode === 'dictating') {
-      activeVoiceKey = 'f5';
-      termDictStarted = true;
-    }
-  } else if (prevActive && !serverVoiceState) {
-    liveVoiceStarted = false;
-    termDictStarted = false;
-    micBridgeStreaming = false;
-    activeVoiceKey = null;
-  }
-  $('#btn-dict')?.classList.toggle('recording', !!(activeVoiceKey === 'f5' && (micBridgeStreaming || termDictStarted || isServerTermDict())));
-  $('#btn-live')?.classList.toggle('recording', isLiveVoiceActive() || isLiveVoiceConnecting());
+function refreshLiveVoice() {
   syncDock();
   window.DeckChat?.interact?.render?.();
 }
 
-function setVoiceWaveLevel(level) {
-  const wave = $('#rec-wave');
-  if (!wave) return;
-  const raw = Number(level) || 0;
-  const v = Math.max(0, Math.min(1, raw > 1 ? raw / 12 : raw));
-  wave.classList.add('driven');
-  const bars = wave.querySelectorAll('i');
-  const weights = [0.65, 1.0, 0.85, 0.72];
-  bars.forEach((b, i) => {
-    const h = Math.round(4 + v * 12 * weights[i]);
-    b.style.height = h + 'px';
-  });
+function endLiveWait() {
+  clearTimeout(liveTimer);
+  liveTimer = 0;
+  liveAsked = 0;
+  liveGranted = false;
+}
+
+function onServerVoiceState(sessionId, voice, voiceError = '') {
+  if (!current || sessionId !== current.id) return;
+  if (voiceError) {
+    endLiveWait();
+    serverVoiceState = null;
+    toast(String(voiceError));
+    refreshLiveVoice();
+    return;
+  }
+  if (voice?.active && monoNow() < liveStopUntil) return;        // letztes Bild vor dem Beenden
+  serverVoiceState = voice && voice.active ? voice : null;
+  if (serverVoiceState?.mode === 'live') endLiveWait();
+  refreshLiveVoice();
+}
+
+function startLiveKey() {
+  liveGranted = true;
+  sendKey('f6');
+  refreshLiveVoice();
+}
+
+function triggerLiveVoice() {
+  if (current?.agent === 'local') { openTalk(); return; }
+  if (!current || current.agent !== 'antigravity') return;
+  if (isLiveVoiceActive() || isLiveVoiceConnecting()) { stopVoiceSession(); return; }
+  window.DeckVoice?.finish?.();
+  DeckMotion.haptic('click');
+  liveStopUntil = 0;
+  liveAsked = Date.now();
+  clearTimeout(liveTimer);
+  liveTimer = setTimeout(() => { endLiveWait(); refreshLiveVoice(); }, VOICE_LIVE_WAIT_MS);
+  // Erst die Berechtigung, dann die Taste: Antigravity öffnet das Mikrofon danach selbst.
+  if (window.Android && typeof Android.micPermission === 'function') Android.micPermission();
+  else startLiveKey();
+  refreshLiveVoice();
+}
+
+function toggleLiveVoiceMute() {
+  if (!current || current.agent !== 'antigravity' || !isLiveVoiceActive()) return;
+  DeckMotion.haptic('click');
+  sendKey('f6');
+}
+
+function stopVoiceSession() {
+  if (!current) return;
+  DeckMotion.haptic('click');
+  const wasActive = isServerLiveVoice() || liveGranted;
+  endLiveWait();
+  liveStopUntil = monoNow() + 1800;
+  serverVoiceState = null;
+  window.DeckChatStore?.applyVoice?.(current.id, null);
+  if (wasActive) sendKey('escape');
+  refreshLiveVoice();
+}
+
+// --- Diktat: Ziele, die voice.js bedient ---
+/** Ohne Argument: Ist ein eigener Cloud-Anbieter eingerichtet? Mit true: dessen Sprachkennung. */
+function cloudDictation(wantLang = false) {
+  const stt = serverSettings?.stt || config?.sttConfig;
+  const cloud = !!(stt?.provider && stt.provider !== NATIVE_STT && stt.cloudReady) && typeof window.Android?.startRecording === 'function';
+  if (!wantLang) return cloud;
+  return stt?.language && stt.language !== 'auto' ? stt.language : '';
+}
+
+function voicePlace(run) {
+  const composer = window.DeckChat?.composer;
+  if (run.target === 'composer' && !$('#chat-composer').hidden && composer?.voicePlace && run.sessionId === current?.id) return composer.voicePlace();
+  const bar = $('#action-bar');
+  return bar && !bar.hidden ? { host: bar, source: $('#voice-done')?.offsetWidth ? $('#voice-done') : $('#btn-dict'), inset: 0 } : null;
+}
+
+let wordsScroll = null;
+function showVoiceWords(text) {
+  const box = $('#voice-words');
+  if (!box || box.textContent === text) return;
+  box.textContent = text;
+  wordsScroll ||= DeckMotion.spring({ preset: 'soft', onUpdate: v => { $('#voice-text').scrollLeft = v; } });
+  wordsScroll.to(Math.max(0, $('#voice-text').scrollWidth - $('#voice-text').clientWidth));
+}
+
+function onDictation(run) {
+  if (!$('#voice-strip').hidden && !isLiveVoiceActive()) showVoiceWords(run.text || (run.phase === 'finishing' ? '' : t('dict_speak')));
+  window.DeckChat?.composer?.syncState?.();
+}
+
+async function insertIntoSession(id, text) {
+  if (!id || !text) return false;
+  try { await post('/sessions/' + encodeURIComponent(id) + '/paste', { text, dictation: true }); DeckMotion.haptic('confirm'); return true; }
+  catch (err) { if (err?.status !== 409) error(err); return false; }
 }
 
 function syncDock() {
@@ -679,71 +770,46 @@ function syncDock() {
   if (!showDock) return;
 
   const st = sessionLiveState(current);
-  const voiceOn = isVoiceActive();
-  const isLive = isLiveVoiceActive() || isLiveVoiceConnecting();
-  const supportsLive = current?.agent === 'antigravity';
+  const live = isLiveVoiceActive() || isLiveVoiceConnecting();
+  const run = window.DeckVoice?.run;
+  // Freihändig ersetzt die Leiste die Tasten; beim Halten bleibt die Taste unter dem Finger liegen.
+  const dictHere = !!run && run.sessionId === current.id && !(run.target === 'composer' && useComposer);
+  const pending = !run && !useComposer ? window.DeckVoice?.waitingFor?.(current.id) : null;
+  const strip = live || (dictHere && !DeckVoice.holding) || !!pending;
+  // Frage beantwortet: Der wartende Text darf jetzt von selbst in die Eingabe (abgeschickt wird er nie).
+  if (pending && pending.state !== st) { pending.state = st; if (st !== 'input') DeckVoice.useWaiting(current.id); }
 
   bar.classList.toggle('is-working', st === 'working');
   bar.classList.toggle('is-input', st === 'input');
+  const supportsLive = current.agent === 'antigravity' || current.agent === 'local';
+  $('#btn-live').hidden = !supportsLive;
+  $('#dock-live-sep').hidden = !supportsLive;
 
-  const btnLive = $('#btn-live');
-  const liveSep = $('#dock-live-sep');
-  if (btnLive) {
-    btnLive.hidden = !supportsLive;
-    btnLive.classList.toggle('recording', isLive);
+  $('#chat-composer').hidden = !useComposer || live;
+  $('#dock-main').hidden = strip || useComposer;
+  $('#dock-main').classList.toggle('is-holding', dictHere && !strip);
+  $('#voice-strip').hidden = !strip;
+  $('#voice-strip').classList.toggle('is-live', live);
+  if (strip) {
+    if (live) {
+      const since = serverVoiceState?.startedAt || liveAsked || Date.now();
+      const sec = Math.max(0, Math.floor((Date.now() - since) / 1000));
+      showVoiceWords(`${liveVoicePhaseLabel()}  ${Math.floor(sec / 60)}:${String(sec % 60).padStart(2, '0')}`);
+      if (!voiceClock) voiceClock = setInterval(syncDock, 1000);
+    } else if (run) onDictation(run);
+    else showVoiceWords(pending.text);
+    $('#voice-done span').textContent = t(live ? 'dock_stop' : pending ? 'dict_insert' : 'dict_done');
+    $('#voice-done').disabled = run?.phase === 'finishing' && !live;
+    $('#voice-discard').hidden = live;
   }
-  if (liveSep) liveSep.hidden = !supportsLive;
+  if (!live && voiceClock) { clearInterval(voiceClock); voiceClock = 0; }
 
-  const termVoiceOn = !!micBridgeStreaming || isLive || (activeVoiceKey === 'f5' && termDictStarted) || isServerTermDict();
-  const hideComposerForVoice = termVoiceOn;
-  const compEl = $('#chat-composer');
-  if (compEl) compEl.hidden = !useComposer || hideComposerForVoice;
-  bar.classList.toggle('has-composer-rec', useComposer && (!!recording || !!dictKeepListening) && !termVoiceOn);
-
-  const dockMain = $('#dock-main');
-  const dockRec = $('#dock-recording');
-  if (dockMain) dockMain.hidden = voiceOn || useComposer;
-  if (dockRec) {
-    dockRec.hidden = !voiceOn;
-    dockRec.classList.toggle('is-live', isLive);
-  }
-  if (voiceOn) {
-    if (!voiceStartAt) {
-      voiceStartAt = (serverVoiceState?.active && serverVoiceState.startedAt) ? serverVoiceState.startedAt : Date.now();
-      updateVoiceTimer();
-      clearInterval(voiceTickTimer);
-      voiceTickTimer = setInterval(updateVoiceTimer, 500);
-    }
-    const lbl = $('#rec-label');
-    if (lbl && !lbl.dataset.partial) {
-      lbl.textContent = isLive ? liveVoicePhaseLabel() : t('dock_rec_dict');
-    }
-  } else {
-    voiceStartAt = 0;
-    clearInterval(voiceTickTimer);
-    voiceTickTimer = 0;
-    const wave = $('#rec-wave');
-    if (wave) {
-      wave.classList.remove('driven');
-      wave.querySelectorAll('i').forEach(b => { b.style.height = ''; });
-    }
-    const lbl = $('#rec-label');
-    if (lbl) { delete lbl.dataset.partial; lbl.textContent = t('dock_rec_dict'); }
-  }
-
-  const open = !!uiPrefs.extraKeys && view === 'terminal' && !voiceOn;
-  const deck = $('#key-deck');
+  const open = !!uiPrefs.extraKeys && view === 'terminal' && !strip;
+  $('#key-deck').hidden = !open;
   const navBtn = $('#btn-more-keys');
-  if (deck) deck.hidden = !open;
-  if (navBtn) {
-    navBtn.classList.toggle('open', open);
-    navBtn.setAttribute('aria-expanded', open ? 'true' : 'false');
-  }
-
-  const quick = $('#quick-input-bar');
-  if (quick) {
-    quick.hidden = !(view === 'terminal' && st === 'input' && !open && !voiceOn);
-  }
+  navBtn.classList.toggle('open', open);
+  navBtn.setAttribute('aria-expanded', open ? 'true' : 'false');
+  $('#quick-input-bar').hidden = !(view === 'terminal' && st === 'input' && !open && !strip);
   window.DeckChat?.composer?.syncState?.();
 }
 
@@ -766,28 +832,26 @@ if ($('#btn-more-keys')) {
   };
   navBtn.addEventListener('pointerdown', e => {
     e.preventDefault();
-    swipe = { id: e.pointerId, x: e.clientX, y: e.clientY, fired: false };
+    swipe = { id: e.pointerId, x: e.clientX, y: e.clientY, fired: false, last: 0 };
     try { navBtn.setPointerCapture(e.pointerId); } catch {}
   });
   navBtn.addEventListener('pointermove', e => {
-    if (!swipe || swipe.id !== e.pointerId || swipe.fired) return;
-    const dx = e.clientX - swipe.x, dy = e.clientY - swipe.y;
-    if (Math.hypot(dx, dy) < 18) return;
-    swipe.fired = true;
+    if (!swipe || swipe.id !== e.pointerId || !current) return;
+    // Erste Taste nach 18 px, dann alle 26 px eine weitere: Ziehen läuft durch Listen, ohne neu anzusetzen.
+    const dx = e.clientX - swipe.x, dy = e.clientY - swipe.y, now = performance.now();
+    if (Math.max(Math.abs(dx), Math.abs(dy)) < (swipe.fired ? 26 : 18) || now - swipe.last < 45) return;
     const dir = Math.abs(dx) > Math.abs(dy) ? (dx > 0 ? 'right' : 'left') : (dy > 0 ? 'down' : 'up');
-    const sym = { up: '↑', down: '↓', left: '←', right: '→' }[dir];
-    if (current) {
-      if (window.Android) Android.haptic();
-      sendKey(dir);
-      flashHint(sym);
-    }
+    DeckMotion.haptic(swipe.fired ? 'tick' : 'click');
+    Object.assign(swipe, { fired: true, last: now, x: e.clientX, y: e.clientY });
+    sendKey(dir);
+    flashHint({ up: '↑', down: '↓', left: '←', right: '→' }[dir]);
   });
   const endSwipe = e => {
     if (!swipe || (e && swipe.id !== e.pointerId)) return;
     const wasFired = swipe.fired;
     swipe = null;
     if (!wasFired && e && e.type === 'pointerup') {
-      if (window.Android) Android.haptic();
+      DeckMotion.haptic('click');
       uiPrefs.extraKeys = !uiPrefs.extraKeys;
       saveUiPrefs();
       applyExtraKeys();
@@ -807,7 +871,7 @@ if ($('#btn-more-keys')) {
 if ($('#btn-deck-kbd')) {
   $('#btn-deck-kbd').onpointerdown = e => e.preventDefault();
   $('#btn-deck-kbd').onclick = () => {
-    if (window.Android) Android.haptic();
+    DeckMotion.haptic('click');
     term.focus();
   };
 }
@@ -816,7 +880,7 @@ $$('[data-extra-key]').forEach(btn => {
   btn.onpointerdown = e => e.preventDefault();
   btn.onclick = () => {
     if (!current) return;
-    if (window.Android) Android.haptic();
+    DeckMotion.haptic('click');
     sendKey(btn.dataset.extraKey);
   };
 });
@@ -824,7 +888,7 @@ $$('[data-extra-text]').forEach(btn => {
   btn.onpointerdown = e => e.preventDefault();
   btn.onclick = () => {
     if (!current) return;
-    if (window.Android) Android.haptic();
+    DeckMotion.haptic('click');
     const txt = btn.dataset.extraText;
     if (ws?.readyState === 1) ws.send(JSON.stringify({ type: 'input', data: txt }));
     else pasteText(txt, false);
@@ -845,7 +909,7 @@ $$('[data-arrow]').forEach(btn => {
     e.preventDefault();
     if (!current) return;
     stopHold();
-    if (window.Android) Android.haptic();
+    DeckMotion.haptic('click');
     sendKey(dir);
     holdDelay = setTimeout(() => {
       holdRepeat = setInterval(() => sendKey(dir), 75);
@@ -860,296 +924,33 @@ $$('[data-arrow]').forEach(btn => {
   });
 });
 
-function triggerTermuxVoiceKey(keyName) {
-  if (!current) return;
-  if (window.Android) Android.haptic();
-  voiceStopCooldownUntil = 0;
-  clearTimeout(voiceConnectTimer);
-  voiceConnectTimer = 0;
-  if (window.Android && (Android.startMicBridge || Android.wakeVoiceBridge)) {
-    activeVoiceKey = keyName;
-    voiceConnectTimer = setTimeout(() => {
-      voiceConnectTimer = 0;
-      if (!micBridgeStreaming && !liveVoiceStarted && !termDictStarted && !serverVoiceState?.active && activeVoiceKey === keyName) {
-        activeVoiceKey = null;
-        syncDock();
-        window.DeckChat?.interact?.render?.();
-      }
-    }, 10000);
-    if (Android.startMicBridge) {
-      Android.startMicBridge(keyName);
-    } else {
-      Android.wakeVoiceBridge(keyName);
-    }
-    syncDock();
-    window.DeckChat?.interact?.render?.();
-  } else {
-    activeVoiceKey = keyName;
-    if (keyName === 'f6') liveVoiceStarted = true;
-    else if (keyName === 'f5') termDictStarted = true;
-    sendKey(keyName);
-    syncDock();
-    window.DeckChat?.interact?.render?.();
-  }
-}
-
-window.deckVoiceBridgeReady = (keyName, ready) => {
-  if (!current || !keyName) return;
-  clearTimeout(voiceConnectTimer);
-  voiceConnectTimer = 0;
-  if (!ready) {
-    micBridgeStreaming = false;
-    liveVoiceStarted = false;
-    termDictStarted = false;
-    activeVoiceKey = null;
-    syncDock();
-    window.DeckChat?.interact?.render?.();
-    toast(t('toast_mic_bridge_err'));
-    return;
-  }
-  if (keyName === 'f6') liveVoiceStarted = true;
-  else if (keyName === 'f5') termDictStarted = true;
-  sendKey(keyName);
-  syncDock();
-  window.DeckChat?.interact?.render?.();
-};
-
-window.deckMicActive = (streaming) => {
-  clearTimeout(voiceConnectTimer);
-  voiceConnectTimer = 0;
-  micBridgeStreaming = !!streaming;
-  if (!streaming && !liveVoiceStarted && !termDictStarted && !serverVoiceState?.active) {
-    activeVoiceKey = null;
-  }
-  $('#btn-dict')?.classList.toggle('recording', !!(activeVoiceKey === 'f5' && (micBridgeStreaming || termDictStarted || isServerTermDict())));
-  $('#btn-live')?.classList.toggle('recording', isLiveVoiceActive() || isLiveVoiceConnecting());
-  syncDock();
-  window.DeckChat?.interact?.render?.();
-  if (!$('#workspace').hidden && view === 'terminal') requestAnimationFrame(() => syncTerminal(true));
-};
-
-function clearJsContinuousTimers() {
-  clearTimeout(dictRestartTimer);
-  dictRestartTimer = 0;
-  clearTimeout(dictStopFallbackTimer);
-  dictStopFallbackTimer = 0;
-}
-
-function finalizeJsContinuousDictation() {
-  clearJsContinuousTimers();
-  const targetComposer = dictVoiceTarget === 'composer' || (!dictVoiceTarget && isComposerVoiceTarget());
-  const composer = targetComposer ? window.DeckChat?.composer : null;
-  const combined = joinVoiceSegment(dictAccumulated, dictLastPartial);
-  dictKeepListening = false;
-  dictAccumulated = '';
-  dictLastPartial = '';
-  dictDiscardPending = false;
-  recording = false;
-  dictVoiceTarget = null;
-  $('#btn-dict')?.classList.remove('recording');
-  if (composer) {
-    composer.insertDictation(combined ? 'text' : 'idle', combined);
-    syncDock();
-    if (combined) toast(t('toast_dict_inserted'));
-  } else {
-    syncDock();
-    if (combined) {
-      pasteText(combined + ' ');
-      toast(t('toast_dict_inserted'));
-    }
-  }
-}
-
-function stopDictationKeepText() {
-  clearJsContinuousTimers();
-  dictKeepListening = false;
-  dictAccumulated = '';
-  dictLastPartial = '';
-  dictDiscardPending = true;
-  recording = false;
-  dictVoiceTarget = null;
-  $('#btn-dict')?.classList.remove('recording');
-  if (window.Android?.cancelRecording) Android.cancelRecording();
-  else if (window.Android?.stopRecording) Android.stopRecording();
-  window.DeckChat?.composer?.setRecording?.(false);
-  syncDock();
-}
-
-function toggleLiveVoiceMute() {
-  if (!current || current.agent !== 'antigravity') return;
-  if (!isLiveVoiceActive()) return;
-  if (window.Android) Android.haptic();
-  sendKey('f6');
-}
-
-function stopVoiceSession(keyToSend = 'auto') {
-  if (!current) return;
-  if (window.Android) Android.haptic();
-  clearTimeout(voiceConnectTimer);
-  voiceConnectTimer = 0;
-  clearJsContinuousTimers();
-
-  const wasLive = isLiveVoiceActive() || isLiveVoiceConnecting();
-  const wasTermDict = (activeVoiceKey === 'f5' && (micBridgeStreaming || termDictStarted)) || isServerTermDict();
-  const hadMicBridge = !!micBridgeStreaming || !!activeVoiceKey || !!liveVoiceStarted || !!termDictStarted || !!serverVoiceState?.active;
-  const hadRecording = !!recording || !!dictKeepListening;
-
-  let resolvedKey = keyToSend;
-  if (resolvedKey === 'auto') {
-    if (wasLive) resolvedKey = 'escape';
-    else if (wasTermDict) resolvedKey = 'f5';
-    else if (hadMicBridge) resolvedKey = 'escape';
-    else resolvedKey = '';
-  }
-
-  if (hadMicBridge) {
-    voiceStopCooldownUntil = (typeof performance !== 'undefined' ? performance.now() : Date.now()) + 1800;
-    if (resolvedKey) sendKey(resolvedKey);
-    micBridgeStreaming = false;
-    liveVoiceStarted = false;
-    termDictStarted = false;
-    serverVoiceState = null;
-    activeVoiceKey = null;
-    if (current?.id) window.DeckChatStore?.applyVoice?.(current.id, null);
-    $('#btn-dict')?.classList.remove('recording');
-    $('#btn-live')?.classList.remove('recording');
-    if (window.Android && Android.stopMicBridge) setTimeout(() => Android.stopMicBridge(), 450);
-  }
-
-  if (hadRecording) {
-    const targetComposer = dictVoiceTarget === 'composer' || (!dictVoiceTarget && isComposerVoiceTarget());
-    const composer = targetComposer ? window.DeckChat?.composer : null;
-    const wasJsContinuous = dictKeepListening;
-    dictKeepListening = false;
-    if (keyToSend === 'escape') {
-      dictDiscardPending = true;
-      dictAccumulated = '';
-      dictLastPartial = '';
-      composer?.cancelDictation?.();
-      if (window.Android?.cancelRecording) Android.cancelRecording();
-      else if (window.Android?.stopRecording) Android.stopRecording();
-    } else {
-      composer?.setRecording?.(false);
-      if (window.Android?.stopRecording) Android.stopRecording();
-      if (wasJsContinuous) {
-        dictStopFallbackTimer = setTimeout(() => {
-          dictStopFallbackTimer = 0;
-          if (!dictDiscardPending && (dictAccumulated || dictLastPartial || dictVoiceTarget)) {
-            finalizeJsContinuousDictation();
-          }
-        }, 900);
-      }
-    }
-    recording = false;
-    $('#btn-dict')?.classList.remove('recording');
-  }
-
-  if (!hadMicBridge && !hadRecording && resolvedKey) {
-    sendKey(resolvedKey);
-  }
-
-  syncDock();
-  window.DeckChat?.interact?.render?.();
-  if (!$('#workspace').hidden && view === 'terminal') requestAnimationFrame(() => syncTerminal(true));
-}
-
 $('#btn-esc').onpointerdown = e => e.preventDefault();
 $('#btn-esc').onclick = () => {
-  if (window.Android) Android.haptic();
+  DeckMotion.haptic('click');
   sendKey('escape');
 };
 
 $('#btn-ctrl-c').onpointerdown = e => e.preventDefault();
 $('#btn-ctrl-c').onclick = () => {
-  if (window.Android) Android.haptic();
+  DeckMotion.haptic('click');
   sendKey('ctrl-c');
 };
 
-function triggerDictation(opts = {}) {
-  if (!current) return;
-  const forComposer = opts?.target === 'composer' || (!opts?.target && isComposerVoiceTarget());
-  if ((activeVoiceKey === 'f5' && (micBridgeStreaming || termDictStarted)) || isServerTermDict()) {
-    stopVoiceSession('f5');
-    return;
-  }
-  if (isLiveVoiceActive() || isLiveVoiceConnecting()) {
-    stopVoiceSession('escape');
-    return;
-  }
-  const sttCfg = serverSettings?.stt || config?.sttConfig;
-  const useCloud = !!(sttCfg?.provider && sttCfg.provider !== 'android-local' && sttCfg.cloudReady)
-    || (config?.stt && config.stt !== 'android-local');
-  if (!forComposer && current.agent === 'antigravity' && !useCloud) {
-    triggerTermuxVoiceKey('f5');
-    return;
-  }
-  if (!window.Android || !Android.startRecording) {
-    if (!forComposer) sendKey('f5');
-    else toast(t('toast_mic_bridge_err'));
-    return;
-  }
-  if (recording || dictKeepListening) {
-    if (window.Android?.haptic) Android.haptic();
-    const wasJsContinuous = dictKeepListening;
-    dictKeepListening = false;
-    clearJsContinuousTimers();
-    Android.stopRecording();
-    if (wasJsContinuous) {
-      dictStopFallbackTimer = setTimeout(() => {
-        dictStopFallbackTimer = 0;
-        if (!dictDiscardPending && (dictAccumulated || dictLastPartial || dictVoiceTarget)) {
-          finalizeJsContinuousDictation();
-        }
-      }, 900);
-    }
-    return;
-  }
-  if (window.Android?.haptic) Android.haptic();
-  clearJsContinuousTimers();
-  dictVoiceTarget = forComposer ? 'composer' : 'terminal';
-  dictDiscardPending = false;
-  dictAccumulated = '';
-  dictLastPartial = '';
-  dictLastSpeechAt = (typeof performance !== 'undefined' ? performance.now() : Date.now());
-  const mode = useCloud ? 'cloud' : 'local';
-  const rawLang = sttCfg?.language || 'auto';
-  const langParam = useCloud
-    ? (rawLang === 'auto' ? '' : rawLang)
-    : (window.DeckI18n ? DeckI18n.getDictationBcp47(rawLang) : 'en-US');
-  const nativeContinuous = !!(window.Android && typeof Android.supportsContinuousVoice === 'function' && Android.supportsContinuousVoice());
-  dictKeepListening = !useCloud && !nativeContinuous;
-  dictLocalMode = mode;
-  dictLocalLang = langParam;
-  try {
-    Android.startRecording(mode, langParam);
-  } catch {
-    Android.startRecording(useCloud ? 'openrouter' : 'local');
-  }
-}
-
-function triggerLiveVoice() {
-  if (!current || current.agent !== 'antigravity') return;
-  if (isLiveVoiceActive() || isLiveVoiceConnecting()) {
-    stopVoiceSession('escape');
-    return;
-  }
-  if (recording || dictKeepListening) stopVoiceSession('escape');
-  triggerTermuxVoiceKey('f6');
-}
-
-$('#btn-dict').onpointerdown = e => e.preventDefault();
-$('#btn-dict').onclick = () => triggerDictation({ target: 'terminal' });
+window.DeckVoice?.bind?.($('#btn-dict'), () => (current ? { target: 'terminal', sessionId: current.id } : null));
 
 $('#btn-live').onpointerdown = e => e.preventDefault();
 $('#btn-live').onclick = triggerLiveVoice;
-
-$('#btn-stop').onpointerdown = e => e.preventDefault();
-$('#btn-stop').onclick = () => stopVoiceSession('auto');
-
-if ($('#btn-rec-esc')) {
-  $('#btn-rec-esc').onpointerdown = e => e.preventDefault();
-  $('#btn-rec-esc').onclick = () => stopVoiceSession('escape');
-}
+$('#voice-done').onpointerdown = e => e.preventDefault();
+$('#voice-done').onclick = () => {
+  if (isLiveVoiceActive() || isLiveVoiceConnecting()) stopVoiceSession();
+  else if (DeckVoice.active) { DeckMotion.haptic('click'); DeckVoice.finish(); }
+  else if (current) DeckVoice.useWaiting(current.id);
+};
+$('#voice-discard').onpointerdown = e => e.preventDefault();
+$('#voice-discard').onclick = () => {
+  DeckMotion.haptic('reject');
+  if (!DeckVoice.cancel() && current) DeckVoice.dropWaiting(current.id);
+};
 
 $('#btn-attach').onpointerdown = e => e.preventDefault();
 $('#btn-attach').onclick = () => {
@@ -1204,152 +1005,6 @@ $('#btn-attach').onclick = () => {
   }
 };
 
-window.deckVoice = (state, value) => {
-  if (state === 'level') {
-    setVoiceWaveLevel(value);
-    return;
-  }
-  const targetComposer = dictVoiceTarget === 'composer' || (!dictVoiceTarget && isComposerVoiceTarget());
-  const composer = targetComposer ? window.DeckChat?.composer : null;
-
-  if (state === 'partial') {
-    if (dictDiscardPending) return;
-    recording = true;
-    dictLastSpeechAt = (typeof performance !== 'undefined' ? performance.now() : Date.now());
-    dictLastPartial = String(value || '');
-    const displayText = dictAccumulated ? joinVoiceSegment(dictAccumulated, dictLastPartial) : dictLastPartial;
-    $('#btn-dict')?.classList.toggle('recording', true);
-    if (composer) {
-      composer.insertDictation('partial', displayText);
-    } else {
-      const lbl = $('#rec-label');
-      if (lbl && displayText) { lbl.dataset.partial = '1'; lbl.textContent = displayText; }
-    }
-    return;
-  }
-  if (state === 'transcribing' || state === 'processing') {
-    if (dictDiscardPending || dictKeepListening) return;
-    if (!composer && value) {
-      const lbl = $('#rec-label');
-      if (lbl) { lbl.dataset.partial = '1'; lbl.textContent = String(value); }
-    }
-    return;
-  }
-  if (state === 'recording') {
-    dictDiscardPending = false;
-    recording = true;
-    $('#btn-dict')?.classList.toggle('recording', true);
-    if (composer) composer.insertDictation('recording', '');
-    syncDock();
-    return;
-  }
-
-  clearJsContinuousTimers();
-
-  if (state === 'text' && dictKeepListening && !dictDiscardPending) {
-    dictAccumulated = joinVoiceSegment(dictAccumulated, value);
-    dictLastPartial = '';
-    dictLastSpeechAt = (typeof performance !== 'undefined' ? performance.now() : Date.now());
-    recording = true;
-    $('#btn-dict')?.classList.toggle('recording', true);
-    if (composer) {
-      if (dictAccumulated) composer.insertDictation('partial', dictAccumulated);
-    } else {
-      const lbl = $('#rec-label');
-      if (lbl && dictAccumulated) { lbl.dataset.partial = '1'; lbl.textContent = dictAccumulated; }
-    }
-    syncDock();
-    if (window.Android?.startRecording) {
-      dictRestartTimer = setTimeout(() => {
-        dictRestartTimer = 0;
-        if (!dictKeepListening || dictDiscardPending) return;
-        try { Android.startRecording(dictLocalMode, dictLocalLang); } catch {}
-      }, 140);
-    }
-    return;
-  }
-
-  if (state === 'error' && dictKeepListening && !dictDiscardPending) {
-    const errStr = String(value || '');
-    const isSilenceErr = !errStr || /keine sprache|no speech|no se detect[oó] voz|aucune voix|nessuna voce|nenhuma fala|konu[sş]ma alg[ıi]lanmad[ıi]|音声が検出|未检测到语音|речь не распознана|timeout|code [678]|\([678]\)/i.test(errStr);
-    if (dictLastPartial) {
-      dictAccumulated = joinVoiceSegment(dictAccumulated, dictLastPartial);
-      dictLastPartial = '';
-    }
-    if (isSilenceErr && (((typeof performance !== 'undefined' ? performance.now() : Date.now()) - dictLastSpeechAt) < 25000) && window.Android?.startRecording) {
-      recording = true;
-      syncDock();
-      dictRestartTimer = setTimeout(() => {
-        dictRestartTimer = 0;
-        if (!dictKeepListening || dictDiscardPending) return;
-        try { Android.startRecording(dictLocalMode, dictLocalLang); } catch {}
-      }, 180);
-      return;
-    }
-    dictKeepListening = false;
-    if (dictAccumulated) {
-      finalizeJsContinuousDictation();
-      return;
-    }
-  }
-
-  const discarded = dictDiscardPending;
-  const prevAcc = dictAccumulated;
-  const prevPart = dictLastPartial;
-  dictDiscardPending = false;
-  dictKeepListening = false;
-  dictAccumulated = '';
-  dictLastPartial = '';
-  recording = false;
-  dictVoiceTarget = null;
-  $('#btn-dict')?.classList.remove('recording');
-
-  if (state === 'error') {
-    const salvaged = !discarded ? joinVoiceSegment(prevAcc, prevPart) : '';
-    if (salvaged) {
-      if (composer) {
-        composer.insertDictation('text', salvaged);
-        syncDock();
-        toast(t('toast_dict_inserted'));
-      } else {
-        syncDock();
-        pasteText(salvaged + ' ');
-        toast(t('toast_dict_inserted'));
-      }
-      return;
-    }
-    if (composer) composer.insertDictation('idle', '');
-    syncDock();
-    if (value) toast(value);
-    return;
-  }
-  if (state === 'text') {
-    const finalText = prevAcc ? joinVoiceSegment(prevAcc, value) : String(value || '');
-    if (discarded) {
-      if (composer) composer.cancelDictation?.();
-      syncDock();
-      return;
-    }
-    if (composer) {
-      composer.insertDictation('text', finalText);
-      syncDock();
-      if (finalText) toast(t('toast_dict_inserted'));
-      return;
-    }
-    syncDock();
-    if (finalText) {
-      pasteText(finalText + ' ');
-      toast(t('toast_dict_inserted'));
-    }
-    return;
-  }
-  if (composer) {
-    if (discarded) composer.cancelDictation?.();
-    else composer.insertDictation('idle', '');
-  }
-  syncDock();
-};
-
 window.deckCapture = async encoded => {
   const bytes = Uint8Array.from(atob(encoded), c => c.charCodeAt(0));
   upload([new File([bytes], 'camera-' + Date.now() + '.jpg', { type: 'image/jpeg' })]);
@@ -1364,7 +1019,41 @@ async function openSession(id, opts = {}) {
 }
 window.deckOpenSession = id => { openSession(id, { preferChat: true }); };
 
+// Zweites Gehirn: wird erst beim ersten Öffnen geladen.
+let brainLoading = null;
+function openBrain(node = '') {
+  DeckMotion.haptic('click');
+  const load = (tag, props) => new Promise((ok, no) => { const e = Object.assign(document.createElement(tag), props); e.onload = ok; e.onerror = () => no(new Error(t('offline'))); document.head.append(e); });
+  const v = document.querySelector('script[src*="app.js"]')?.src.split('?')[1] || '';
+  brainLoading ||= load('link', { rel: 'stylesheet', href: 'brain/brain.css?' + v })
+    .then(() => load('script', { src: 'brain/brain-gl.js?' + v }))
+    .then(() => load('script', { src: 'brain/brain.js?' + v }));
+  return brainLoading.then(() => DeckBrain.open({ node })).catch(e => { brainLoading = null; error(e); });
+}
+$('#open-brain').onclick = () => openBrain();
+
+// Lokale Modelle und Gespräch: ebenfalls erst beim ersten Öffnen.
+let localLoading = null;
+function loadLocal() {
+  const load = (tag, props) => new Promise((ok, no) => { const e = Object.assign(document.createElement(tag), props); e.onload = ok; e.onerror = () => no(new Error(t('offline'))); document.head.append(e); });
+  const v = document.querySelector('script[src*="app.js"]')?.src.split('?')[1] || '';
+  localLoading ||= load('link', { rel: 'stylesheet', href: 'local/local.css?' + v })
+    .then(() => Promise.all([load('script', { src: 'local/local.js?' + v }), load('script', { src: 'local/talk.js?' + v })]));
+  return localLoading.catch(e => { localLoading = null; throw e; });
+}
+const openLocal = (opts = {}) => { DeckMotion.haptic('click'); return loadLocal().then(() => DeckLocal.open(opts)).catch(error); };
+const openTalk = () => { DeckMotion.haptic('click'); window.DeckVoice?.finish?.(); return loadLocal().then(() => DeckTalk.open()).catch(error); };
+async function startLocal(model = '') {
+  try {
+    const s = await post('/sessions', { agent: 'local', cwd: localStorage.getItem('deck-last-cwd-local') || current?.cwd || homeDir, mode: 'manual', ...(model ? { model } : {}) });
+    await refresh();
+    selectSession(s, { preferChat: true });
+  } catch (err) { error(err); }
+}
+$('#open-local').onclick = () => openLocal();
+
 function home() {
+  if (window.DeckVoice?.run?.sessionId) DeckVoice.finish();
   window.DeckChat?.interact?.closeDrawer?.();
   term.blur();
   if (focusMode) setFocusMode(false);
@@ -1378,9 +1067,9 @@ function home() {
   if (online) loadUsage(false);
 }
 $('#home').onclick = home;
-$('#back-deck').onclick = () => { document.body.classList.remove('chat-compact'); document.body.classList.add('deck-list'); welcomeBg.sync(); syncPresence(); renderSessions(); };
+$('#back-deck').onclick = () => { DeckMotion.haptic('click'); DeckNav.showList(); };
 $('#running-count').onclick = () => {
-  if (window.Android) Android.haptic();
+  DeckMotion.haptic('click');
   list = 'active';
   filter = 'all';
   $$('.side-tabs button').forEach(x => x.classList.toggle('active', x.dataset.list === 'active'));
@@ -1474,7 +1163,7 @@ function showPopup(evt) {
   if (seenPopupEvents.size > 60) seenPopupEvents.delete(seenPopupEvents.values().next().value);
   const stack = $('#popup-stack');
   if (!stack) return;
-  if (window.Android) Android.haptic();
+  DeckMotion.haptic('click');
   const kind = evt.kind || 'done';
   const agent = A[evt.agent] ? evt.agent : 'antigravity';
   const card = document.createElement('div');
@@ -1513,154 +1202,29 @@ let lastListSig = '', lastStripSig = '', lastResumeSig = '';
 let activeSwipeId = null, deferredSessionRender = false;
 
 function attachSessionCardSwipe(row, card, id) {
-  let pointerId = null, startX = 0, startY = 0, lastDx = 0, locked = null, armed = false, clearTimer = 0;
-  const bgLeft = row.querySelector('.swipe-bg-left');
-  const bgRight = row.querySelector('.swipe-bg-right');
-  const chipLeft = bgLeft?.querySelector('.swipe-chip');
-  const chipRight = bgRight?.querySelector('.swipe-chip');
-  const lblLeft = bgLeft?.querySelector('.swipe-lbl');
-  const lblRight = bgRight?.querySelector('.swipe-lbl');
-
-  const clearInline = el => {
-    if (!el) return;
-    el.style.transition = '';
-    el.style.transform = '';
-    el.style.opacity = '';
-    el.style.width = '';
-    el.style.maxWidth = '';
-  };
-
-  const finishVisualReset = () => {
-    clearTimeout(clearTimer);
-    clearTimer = setTimeout(() => {
-      row.classList.remove('is-swiping', 'swipe-dir-left', 'swipe-dir-right', 'swipe-armed');
-      clearInline(card);
-      clearInline(bgLeft);
-      clearInline(bgRight);
-      clearInline(chipLeft);
-      clearInline(chipRight);
-      clearInline(lblLeft);
-      clearInline(lblRight);
-      if (deferredSessionRender && !activeSwipeId) {
-        deferredSessionRender = false;
-        renderSessions();
-      }
-    }, 270);
-  };
-
-  row.addEventListener('pointerdown', e => {
-    if (!e.isPrimary || (e.pointerType === 'mouse' && e.button !== 0)) return;
-    clearTimeout(clearTimer);
-    pointerId = e.pointerId;
-    startX = e.clientX;
-    startY = e.clientY;
-    lastDx = 0;
-    locked = null;
-    armed = false;
+  const act = fn => () => { const target = sessions.find(x => x.id === id); if (target) fn(target); };
+  DeckNav.card(row, card, {
+    onStart: () => { activeSwipeId = id; },
+    onDone: () => {
+      if (activeSwipeId === id) activeSwipeId = null;
+      if (deferredSessionRender && !activeSwipeId) { deferredSessionRender = false; renderSessions(); }
+    },
+    right: act(deleteSession),
+    left: act(openSessionManage)
   });
+}
 
-  row.addEventListener('pointermove', e => {
-    if (e.pointerId !== pointerId || pointerId === null) return;
-    const dx = e.clientX - startX;
-    const dy = e.clientY - startY;
-    if (!locked) {
-      if (Math.abs(dy) > 10 && Math.abs(dy) > Math.abs(dx)) {
-        locked = 'y';
-        return;
-      }
-      if (Math.abs(dx) > 12 && Math.abs(dx) > Math.abs(dy) * 1.25) {
-        locked = 'x';
-        activeSwipeId = id;
-        try { row.setPointerCapture(e.pointerId); } catch {}
-        row.classList.add('is-swiping');
-        card.style.transition = 'none';
-      } else {
-        return;
-      }
-    }
-    if (locked !== 'x') return;
-    e.preventDefault();
-    const sign = dx < 0 ? -1 : 1;
-    const rawAbs = Math.abs(dx);
-    const damped = rawAbs <= 104 ? rawAbs : 104 + Math.min(32, (rawAbs - 104) * 0.35);
-    const mag = Math.min(136, Math.max(0, damped));
-    lastDx = sign * mag;
-
-    const threshold = Math.min(92, Math.max(66, row.offsetWidth * 0.28));
-    const p = Math.min(1, mag / threshold);
-    const scale = (1 - p * 0.015).toFixed(4);
-    const cardOpacity = (lastDx > 0 ? 1 - p * 0.56 : 1 - p * 0.36).toFixed(3);
-    card.style.transform = `translate3d(${lastDx}px, 0, 0) scale(${scale})`;
-    card.style.opacity = cardOpacity;
-
-    const goingRight = lastDx > 0;
-    row.classList.toggle('swipe-dir-right', goingRight);
-    row.classList.toggle('swipe-dir-left', !goingRight);
-
-    const activeBg = goingRight ? bgLeft : bgRight;
-    const otherBg = goingRight ? bgRight : bgLeft;
-    const activeChip = goingRight ? chipLeft : chipRight;
-    const activeLbl = goingRight ? lblLeft : lblRight;
-
-    if (otherBg) {
-      otherBg.style.transition = 'none';
-      otherBg.style.width = '0px';
-      otherBg.style.opacity = '0';
-    }
-    if (activeBg) {
-      activeBg.style.transition = 'none';
-      activeBg.style.width = Math.max(0, Math.round(mag - 6)) + 'px';
-      activeBg.style.opacity = Math.min(1, Math.max(0, (mag - 8) / 44)).toFixed(3);
-    }
-    if (activeChip) {
-      activeChip.style.transform = `scale(${(0.84 + p * 0.16).toFixed(3)})`;
-    }
-    if (activeLbl) {
-      activeLbl.style.opacity = Math.min(1, Math.max(0, (mag - 56) / 30)).toFixed(3);
-      activeLbl.style.maxWidth = mag >= 54 ? '120px' : '0px';
-    }
-
-    const nowArmed = rawAbs >= threshold;
-    if (nowArmed !== armed) {
-      armed = nowArmed;
-      row.classList.toggle('swipe-armed', armed);
-      if (armed && window.Android) Android.haptic();
-    }
-  });
-
-  const endSwipe = e => {
-    if (e.pointerId !== pointerId || pointerId === null) return;
-    const wasHorizontal = locked === 'x';
-    const triggered = wasHorizontal && e.type === 'pointerup' && armed;
-    const dir = lastDx > 0 ? 'right' : 'left';
-    pointerId = null;
-    locked = null;
-    armed = false;
-    if (!wasHorizontal) return;
-    try { if (row.hasPointerCapture?.(e.pointerId)) row.releasePointerCapture(e.pointerId); } catch {}
-    card._suppressClickUntil = Date.now() + 350;
-    card.style.transition = 'transform 260ms cubic-bezier(0.22, 1, 0.36, 1), opacity 220ms ease-out';
-    card.style.transform = 'translate3d(0, 0, 0) scale(1)';
-    card.style.opacity = '1';
-    for (const bg of [bgLeft, bgRight]) {
-      if (!bg) continue;
-      bg.style.transition = 'opacity 190ms ease-out, width 240ms cubic-bezier(0.22, 1, 0.36, 1)';
-      bg.style.opacity = '0';
-      bg.style.width = '0px';
-    }
-    if (activeSwipeId === id) activeSwipeId = null;
-    finishVisualReset();
-    if (triggered) {
-      const target = sessions.find(x => x.id === id);
-      if (target) {
-        if (dir === 'right') deleteSession(target);
-        else openSessionManage(target);
-      }
-    }
-  };
-
-  row.addEventListener('pointerup', endSwipe);
-  row.addEventListener('pointercancel', endSwipe);
+const liveLine = (s, st) => (st === 'ended' ? '' : s.liveStatus || s.liveDetail || (st === 'input' ? t('waiting_approval') : ''));
+const resumeLine = (s, st) => s.liveStatus || s.liveDetail || (st === 'input' ? t('waiting_input_short') : shortPath(s.cwd));
+/** Nur der laufende Text hat sich geändert: dort eintragen, statt die Liste neu zu bauen. */
+function patchLive(rows, items, line, target) {
+  const byId = new Map(items.map(s => [s.id, s]));
+  for (const row of $$(rows)) {
+    const s = byId.get(row.dataset.id || row.dataset.resume), el = row.querySelector(target);
+    if (!s || !el) continue;
+    const text = line(s, sessionLiveState(s));
+    if (el.textContent !== text) el.textContent = text;
+  }
 }
 
 function renderSessions() {
@@ -1673,13 +1237,12 @@ function renderSessions() {
       deferredSessionRender = true;
     } else {
       const listSig = list + '|' + filter + '|' + q + '|' + (current?.id || '') + '|' +
-        items.map(s => `${s.id}:${s.agent}:${s.state}:${sessionLiveState(s)}:${s.liveStatus || ''}:${s.liveDetail || ''}:${s.pinned}:${s.title}:${s.cwd}`).join('\n');
+        items.map(s => `${s.id}:${s.agent}:${s.state}:${sessionLiveState(s)}:${s.pinned}:${s.title}:${s.cwd}`).join('\n');
       if (listSig !== lastListSig) {
         lastListSig = listSig;
         $('#session-list').innerHTML = items.length
           ? items.map(s => {
               const st = sessionLiveState(s);
-              const liveText = st === 'ended' ? '' : (s.liveStatus || s.liveDetail || (st === 'input' ? t('waiting_approval') : ''));
               return `
             <div class="swipe-row" data-swipe-id="${s.id}">
               <div class="swipe-bg swipe-bg-left" aria-hidden="true">
@@ -1699,7 +1262,7 @@ function renderSessions() {
                 <span class="grow">
                   <span class="title">${s.pinned ? '◆ ' : ''}${esc(s.title)}</span>
                   <span class="sub">${esc(shortPath(s.cwd))}</span>
-                  ${liveText ? `<span class="live-line">${esc(liveText)}</span>` : ''}
+                  <span class="live-line">${esc(liveLine(s, st))}</span>
                 </span>
                 <span class="badge ${st}"><i class="s-dot ${st}" aria-hidden="true"></i>${statusLabel(st)}</span>
               </button>
@@ -1711,12 +1274,11 @@ function renderSessions() {
           const id = card?.dataset.id;
           if (!card || !id) return;
           card.onclick = () => {
-            if (Date.now() < (card._suppressClickUntil || 0)) return;
             selectSession(sessions.find(s => s.id === id));
           };
           attachSessionCardSwipe(row, card, id);
         });
-      }
+      } else patchLive('#session-list .session-card', items, liveLine, '.live-line');
     }
   } else {
     lastListSig = '';
@@ -1768,7 +1330,7 @@ function renderSessions() {
     const topResume = [...stripItems]
       .sort((a, b) => rank[sessionLiveState(a)] - rank[sessionLiveState(b)] || (b.updated || b.created) - (a.updated || a.created))
       .slice(0, 4);
-    const rSig = topResume.map(s => `${s.id}:${s.agent}:${s.title}:${sessionLiveState(s)}:${s.liveStatus || ''}:${s.liveDetail || ''}`).join('\n');
+    const rSig = topResume.map(s => `${s.id}:${s.agent}:${s.title}:${sessionLiveState(s)}`).join('\n');
     if (rSig !== lastResumeSig) {
       lastResumeSig = rSig;
       resumeHost.hidden = !topResume.length;
@@ -1781,23 +1343,22 @@ function renderSessions() {
           <div class="resume-cards">
             ${topResume.map(s => {
               const st = sessionLiveState(s);
-              const sub = s.liveStatus || s.liveDetail || (st === 'input' ? t('waiting_input_short') : shortPath(s.cwd));
               return `
                 <button type="button" class="resume-card state-${st}" data-resume="${s.id}" style="--a:${A[s.agent].color}">
                   ${avatar(s.agent, st)}
                   <span class="resume-card-meta">
                     <span class="resume-card-title"><i class="s-dot ${st}" aria-hidden="true"></i>${esc(s.title)}</span>
-                    <span class="resume-card-sub">${esc(sub)}</span>
+                    <span class="resume-card-sub">${esc(resumeLine(s, st))}</span>
                   </span>
                 </button>`;
             }).join('')}
           </div>`;
         $$('[data-resume]').forEach(b => b.onclick = () => {
-          if (window.Android) Android.haptic();
+          DeckMotion.haptic('click');
           selectSession(sessions.find(s => s.id === b.dataset.resume));
         });
       }
-    }
+    } else patchLive('#resume-strip .resume-card', topResume, resumeLine, '.resume-card-sub');
   }
   updateFocusPill();
   syncDock();
@@ -1857,63 +1418,70 @@ async function refresh() {
   refreshFails = 0;
   lastSessionsRefreshAt = Date.now();
   if (!online) connection(true);
+  takeSessions(items);
+  return true;
+}
+function takeSessions(items) {
   sessions = items.filter(s => A[s.agent]);
   if (current) {
     const found = sessions.find(s => s.id === current.id);
     if (found) current = found; else clearSession(current.id);
   }
   renderSessions();
-  return true;
 }
+
+/** Der erste Bildschirm aus einer Antwort. Der frühe Abruf aus dem Kopf der Seite gilt nur einmal. */
+async function loadBoot() {
+  const early = window.deckBoot;
+  window.deckBoot = null;
+  if (early) try { return await early; } catch {}
+  return data('/boot');
+}
+const bootDone = () => document.documentElement.classList.remove('boot-session');
 
 async function connect() {
   clearTimeout(retryTimer);
   try {
-    config = await data('/config');
+    const boot = await loadBoot();
+    config = boot.config;
+    serverSettings = boot.settings;
+    projects = boot.projects;
     if (config.home) homeDir = config.home;
-    if (config.agents && typeof config.agents === 'object') {
-      let addedAgent = false;
-      for (const [k, v] of Object.entries(config.agents)) {
-        if (!A[k] && v) {
-          A[k] = {
-            name: v.name || k,
-            short: v.short || k.slice(0, 2).toUpperCase(),
-            alias: v.alias || k.slice(0, 2),
-            index: v.index || '99',
-            vendor: v.vendor || 'Test',
-            tagline: v.tagline || '',
-            color: v.color || '#22D3EE',
-            usage: false,
-            iconAgent: k === 'fake' ? 'claude' : undefined
-          };
-          addedAgent = true;
-        }
-      }
-      if (addedAgent) {
-        if (typeof renderAgentGrid === 'function') renderAgentGrid();
-        if (typeof renderFilters === 'function') renderFilters();
-      }
+    let addedAgent = false;
+    for (const [k, v] of Object.entries(config.agents || {})) {
+      if (A[k] || !v) continue;
+      A[k] = {
+        name: v.name || k,
+        short: v.short || k.slice(0, 2).toUpperCase(),
+        alias: v.alias || k.slice(0, 2),
+        index: v.index || '99',
+        vendor: v.vendor || 'Test',
+        tagline: v.tagline || '',
+        color: v.color || '#22D3EE',
+        usage: false,
+        iconAgent: k === 'fake' ? 'claude' : undefined
+      };
+      addedAgent = true;
     }
-    try {
-      serverSettings = await data('/settings');
-      if (window.DeckI18n && serverSettings?.language && serverSettings.language !== 'auto' && !localStorage.getItem('deck-lang')) {
-        applyLanguage(serverSettings.language, { syncServer: false });
-      } else if (window.DeckI18n && DeckI18n.getLang() !== 'auto' && serverSettings?.language !== DeckI18n.getLang()) {
-        data('/settings', { method: 'PATCH', body: JSON.stringify({ language: DeckI18n.getLang() }) }).then(s => { serverSettings = s; }).catch(() => {});
-      }
-    } catch {}
+    if (addedAgent) { renderAgentGrid(); renderFilters(); }
+    if (window.DeckI18n) {
+      const own = DeckI18n.getLang(), theirs = serverSettings?.language;
+      if (theirs && theirs !== 'auto' && !localStorage.getItem('deck-lang')) applyLanguage(theirs, { syncServer: false });
+      else if (own !== 'auto' && theirs !== own) data('/settings', { method: 'PATCH', body: JSON.stringify({ language: own }) }).then(s => { serverSettings = s; }).catch(() => {});
+    }
     connection(true);
-    await refresh();
+    takeSessions(boot.sessions);
     openSocket();
-    loadUsage(false);
-    projects = await data('/projects');
     const wanted = window.Android && Android.pendingSession ? Android.pendingSession() : '';
     if (wanted) await openSession(wanted);
-    const last = localStorage.getItem('deck-last');
-    if (!current && last && sessions.find(s => s.id === last && !s.archived)) {
-      selectSession(sessions.find(s => s.id === last));
-    }
+    const last = !current && sessions.find(s => s.id === localStorage.getItem('deck-last') && !s.archived);
+    if (last) selectSession(last);
+    bootDone();
+    performance.mark?.('deck-usable');
+    loadUsage(false);
+    refresh();
   } catch {
+    bootDone();
     connection(false);
     retryTimer = setTimeout(connect, 3500);
   }
@@ -1968,6 +1536,10 @@ function openSocket() {
       window.DeckChat?.onStatus?.(current);
       return;
     }
+    if (m.type === 'dict') { window.DeckVoice?.onMessage?.(m); return; }
+    if (typeof m.type === 'string' && m.type.startsWith('local:')) { window.DeckLocal?.onMessage(m); return; }
+    if (typeof m.type === 'string' && m.type.startsWith('talk')) { window.DeckTalk?.onMessage(m); return; }
+    if (m.type === 'brain:rev' || m.type === 'brain:live') { window.DeckBrain?.onMessage(m); return; }
     if (m.type === 'sessions:changed') {
       refresh();
       return;
@@ -1995,7 +1567,7 @@ function openSocket() {
       wsReady = true;
       connection(true);
       if (CLIENT_ASSET_VERSION && m.assetVersion && m.assetVersion !== CLIENT_ASSET_VERSION && !reloadScheduled) {
-        const hasDraft = !!window.DeckChat?.composer?.hasText?.();
+        const hasDraft = !!window.DeckChat?.composer?.hasText?.() || !!window.DeckVoice?.active;
         if (!hasDraft) {
           reloadScheduled = true;
           setTimeout(() => location.reload(), 1000);
@@ -2005,6 +1577,7 @@ function openSocket() {
       }
       lastPresenceSig = '';
       syncPresence();
+      window.DeckVoice?.onSocketReady?.();
       window.DeckChat?.onSocketReady?.();
       if (Date.now() - lastSessionsRefreshAt > 30000) refresh();
       if (current) {
@@ -2076,6 +1649,8 @@ function openSocket() {
   };
   ws.onclose = () => {
     wsReady = false;
+    window.DeckVoice?.onSocketClosed?.();
+    window.DeckTalk?.onSocketClosed?.();
     connection(false, t('reconnecting'));
     clearTimeout(retryTimer);
     retryTimer = setTimeout(connect, 2500);
@@ -2086,7 +1661,11 @@ function openSocket() {
 const VALID_VIEWS = new Set(['chat', 'terminal', 'files', 'changes', 'preview', 'browser']);
 async function selectSession(s, opts = {}) {
   if (!s || !A[s.agent]) return;
+  DeckNav.finish();
+  const on = c => document.body.classList.contains(c);
+  const from = on('deck-list') ? 'list' : on('has-session') || document.documentElement.classList.contains('boot-session') ? '' : 'home';
   detachTermFromDrawer();
+  if (window.DeckVoice?.active && DeckVoice.run.sessionId !== s.id) DeckVoice.finish();
   current = s;
   browsePath = s.cwd;
   chatSignature = '';
@@ -2121,13 +1700,12 @@ async function selectSession(s, opts = {}) {
   $('#session-folder').textContent = shortPath(s.cwd);
   $('#session-avatar').innerHTML = agentIcon(s.agent);
   $('#session-avatar').style.color = A[s.agent].color;
+  window.DeckClaude?.onSession?.();
   document.documentElement.style.setProperty('--accent', A[s.agent].color);
   renderSessions();
   pendingSoftSnapshot = null;
   serverVoiceState = null;
-  liveVoiceStarted = false;
-  termDictStarted = false;
-  activeVoiceKey = null;
+  endLiveWait();
   term.reset();
   dt.reset();
   lastSentSize = '';
@@ -2149,10 +1727,13 @@ async function selectSession(s, opts = {}) {
   }
   window.DeckChat?.open?.(s);
   setView(initialView, { skipViewWs: true });
+  if (from === 'list') DeckNav.enter();
+  else if (from === 'home' && !DeckMotion.calm()) $('#workspace').animate?.([{ opacity: 0, transform: 'translateY(14px)' }, { opacity: 1, transform: 'none' }], { duration: 190, easing: 'cubic-bezier(0.22,1,0.36,1)' });
   await refreshArtifacts();
 }
 
 function setView(v, opts = {}) {
+  if (DeckNav.busy) DeckNav.finish();
   if (current?.agent === 'shell' && v === 'chat') v = 'terminal';
   view = v;
   if (current?.id) {
@@ -2206,7 +1787,9 @@ function syncNativeBrowserLayout() {
     && document.body.classList.contains('has-session')
     && !document.body.classList.contains('deck-list')
     && !focusMode
-    && !$('#modal')?.open);
+    && !sheet.isOpen
+    && !['brain-open', 'local-open', 'talk-open'].some(c => document.body.classList.contains(c))
+    && !DeckNav.busy);
   if (!shouldShow) {
     if (lastBrowserVisible) {
       lastBrowserVisible = false;
@@ -2279,9 +1862,23 @@ if (typeof ResizeObserver === 'function' && $('#browser-stage')) {
   new ResizeObserver(() => syncNativeBrowserLayout()).observe($('#browser-stage'));
 }
 window.addEventListener('resize', syncNativeBrowserLayout);
-$$('#view-tabs button').forEach(b => b.onclick = () => setView(b.dataset.view));
+$$('#view-tabs button').forEach(b => b.onclick = () => DeckNav.toView(b.dataset.view));
 
-async function newSession(agent = 'antigravity', resume = null) {
+const CLAUDE_MODES = [
+  { id: 'guarded', title: 'cm_mode_guarded', sub: 'cm_mode_guarded_sub', tag: 'cm_recommended' },
+  { id: 'plan', title: 'cm_planfirst', sub: 'cm_planfirst_sub' },
+  { id: 'edit', title: 'cm_mode_edit', sub: 'cm_mode_edit_sub' },
+  { id: 'manual', title: 'cm_mode_manual', sub: 'cm_mode_manual_sub' },
+  { id: 'local', title: 'cm_mode_none', sub: 'cm_mode_none_sub' }
+];
+function claudeModeCards(value) {
+  return `<div class="cl-modes" role="radiogroup" aria-label="${esc(t('field_permissions'))}">${CLAUDE_MODES.map(m => `
+    <button type="button" class="cl-mode${m.id === value ? ' is-on' : ''}" role="radio" aria-checked="${m.id === value}" data-cmode="${m.id}">
+      <i></i><span>${esc(t(m.title))}${m.tag ? ` <em>${esc(t(m.tag))}</em>` : ''}<small>${esc(t(m.sub))}</small></span>
+    </button>`).join('')}</div>`;
+}
+
+async function newSession(agent = 'antigravity', resume = null, prefill = null) {
   if (typeof agent !== 'string' || !A[agent]) agent = 'antigravity';
   let selected = agent;
   modal(resume ? t('resume_session_title') : t('new_session_title'), `
@@ -2296,11 +1893,11 @@ async function newSession(agent = 'antigravity', resume = null) {
         <input id="new-title" placeholder="${esc(t('field_session_placeholder'))}" value="${esc(resume?.title || '')}">
       </label>
       <label class="form-field">${esc(t('field_project_dir'))}
-        <input id="new-cwd" list="project-options" value="${esc(resume?.cwd || current?.cwd || homeDir)}" required>
+        <input id="new-cwd" list="project-options" value="${esc(resume?.cwd || prefill?.cwd || current?.cwd || homeDir)}" required>
         <datalist id="project-options">${projects.map(p => `<option value="${esc(p)}">`).join('')}</datalist>
       </label>
       <div class="form-row">
-        <label class="form-field">${esc(t('field_permissions'))}
+        <label class="form-field" id="mode-field">${esc(t('field_permissions'))}
           <select id="new-mode">
             <option value="local">${esc(t('mode_local'))}</option>
             <option value="manual">${esc(t('mode_manual'))}</option>
@@ -2320,6 +1917,7 @@ async function newSession(agent = 'antigravity', resume = null) {
           </select>
         </label>
       </div>
+      <div id="claude-modes" hidden></div>
       <label class="form-field" id="model-field">${esc(t('field_model'))}
         <input id="new-model" placeholder="${esc(t('model_placeholder'))}">
       </label>
@@ -2340,11 +1938,27 @@ async function newSession(agent = 'antigravity', resume = null) {
     grok: t('hint_grok'),
     opencode: t('hint_opencode'),
     hermes: t('hint_hermes'),
+    local: t('hint_local'),
     shell: t('hint_shell')
   };
+  // Claude kennt einen geprüften Automatikmodus; darum stehen die Möglichkeiten hier mit einem Satz Erklärung.
+  let claudeMode = resume?.mode && CLAUDE_MODES.some(m => m.id === resume.mode) ? resume.mode : (config?.claude?.mode || 'local');
+  $('#claude-modes').innerHTML = claudeModeCards(claudeMode);
+  $$('[data-cmode]').forEach(b => b.onclick = () => {
+    claudeMode = b.dataset.cmode;
+    window.DeckMotion?.haptic('tick');
+    $$('[data-cmode]').forEach(x => { x.classList.toggle('is-on', x === b); x.setAttribute('aria-checked', String(x === b)); });
+  });
+  const running = sessions.filter(s => s.agent === 'claude' && s.state === 'running' && !s.archived).length;
+  let modeTouched = false;
+  $('#new-mode').onchange = () => { modeTouched = true; };
   const update = () => {
+    if (!modeTouched) $('#new-mode').value = selected === 'local' ? 'manual' : 'local';   // kleine Modelle fragen lieber
+    $('#new-effort').closest('.form-field').hidden = selected === 'local' || selected === 'shell';
     $$('[data-pick]').forEach(b => b.classList.toggle('selected', b.dataset.pick === selected));
-    $('#agent-hint').textContent = hints[selected] || '';
+    $('#mode-field').hidden = selected === 'claude';
+    $('#claude-modes').hidden = selected !== 'claude';
+    $('#agent-hint').textContent = selected === 'claude' && running >= 3 ? t('cm_many') : hints[selected] || '';
   };
   update();
   $$('[data-pick]').forEach(b => b.onclick = () => { selected = b.dataset.pick; update(); });
@@ -2356,7 +1970,7 @@ async function newSession(agent = 'antigravity', resume = null) {
         agent: selected,
         cwd: $('#new-cwd').value,
         title: $('#new-title').value,
-        mode: $('#new-mode').value,
+        mode: selected === 'claude' ? claudeMode : $('#new-mode').value,
         model: $('#new-model').value,
         effort: $('#new-effort').value,
         worktree: $('#new-worktree').checked,
@@ -2364,7 +1978,9 @@ async function newSession(agent = 'antigravity', resume = null) {
       });
       closeModal();
       await refresh();
-      selectSession(s);
+      // Mitgenommenes steht im Eingabefeld bereit. Abgeschickt wird es nie von selbst.
+      if (prefill?.draft) window.DeckChat?.composer?.seedDraft?.(s.id, prefill.draft(s.agent));
+      selectSession(s, prefill?.draft ? { preferChat: true } : {});
       toast(t('toast_session_started'));
     } catch (err) {
       error(err);
@@ -2407,8 +2023,7 @@ if ($('#new-welcome')) $('#new-welcome').onclick = () => newSession();
             const gy = rowOffset + r;
             const ci = (gx + gy) % COLORS.length;
             const color = COLORS[ci];
-            const delay = (-((gx * 0.14 + gy * 0.18) % 8)).toFixed(2);
-            rects.push(`<rect class="m-px" x="${gx * STEP}" y="${gy * STEP}" width="${SIZE}" height="${SIZE}" rx="${RX}" fill="${color}" style="animation-delay:${delay}s"/>`);
+            rects.push(`<rect class="m-px" x="${gx * STEP}" y="${gy * STEP}" width="${SIZE}" height="${SIZE}" rx="${RX}" fill="${color}"/>`);
           }
         }
       }
@@ -2438,6 +2053,7 @@ const welcomeBg = (function initWelcomeCanvas() {
   const reduceMotion = window.matchMedia?.('(prefers-reduced-motion: reduce)');
   let w = 0, h = 0, dpr = 1, raf = 0, lastFrame = 0, inViewport = true;
   let pulse = null; // { x, y, t }
+  let timer = 0, clock = 0, restAt = 0, hero = null;
 
   function resize() {
     const r = host.getBoundingClientRect();
@@ -2448,6 +2064,8 @@ const welcomeBg = (function initWelcomeCanvas() {
     canvas.width = Math.round(w * dpr);
     canvas.height = Math.round(h * dpr);
     ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    const el = $('.mosaic-title')?.getBoundingClientRect();
+    hero = el && el.width > 10 && el.height > 10 ? { x: el.left - r.left + el.width * 0.5, y: el.top - r.top + el.height * 0.5, rx: el.width * 0.56 + 18, ry: el.height * 0.62 + 16 } : null;
   }
 
   function visible() {
@@ -2464,18 +2082,7 @@ const welcomeBg = (function initWelcomeCanvas() {
     const t = now * 0.001;
 
     // Locate the mosaic hero so the lattice & sanctuary lock onto the real optical axes
-    const heroEl = $('.mosaic-title');
-    let hx = w * 0.5, hy = h * 0.36, hrx = w * 0.38, hry = 92;
-    if (heroEl) {
-      const hr = heroEl.getBoundingClientRect();
-      const wr = host.getBoundingClientRect();
-      if (hr.width > 10 && hr.height > 10) {
-        hx = (hr.left - wr.left) + hr.width * 0.5;
-        hy = (hr.top - wr.top) + hr.height * 0.5;
-        hrx = hr.width * 0.56 + 18;
-        hry = hr.height * 0.62 + 16;
-      }
-    }
+    const hx = hero?.x ?? w * 0.5, hy = hero?.y ?? h * 0.36, hrx = hero?.rx ?? w * 0.38, hry = hero?.ry ?? 92;
 
     // Center-anchored architectural pitch: aligns major fiducial axes symmetrically with hero & 2x2 tile centers
     const pitch = w < 520 ? 23 : 26;
@@ -2581,42 +2188,34 @@ const welcomeBg = (function initWelcomeCanvas() {
     }
   }
 
+  // 15 Bilder je Sekunde genügen für die ruhige Welle. Nach 20 s ohne Berührung bleibt sie stehen und kostet nichts mehr.
   function loop(now) {
-    if (!visible()) { raf = 0; return; }
-    // Calibrated <= 15fps cap for calm motion & ultra-low mobile CPU/battery load
-    if (now - lastFrame >= 66) {
-      lastFrame = now;
-      draw(now);
-    }
-    raf = requestAnimationFrame(loop);
+    raf = 0;
+    if (!visible()) return;
+    clock += Math.min(100, now - (lastFrame || now));
+    lastFrame = now;
+    draw(clock);
+    if (now < restAt) timer = setTimeout(() => { timer = 0; raf = requestAnimationFrame(loop); }, 60);
   }
-
+  function stop() { clearTimeout(timer); cancelAnimationFrame(raf); timer = raf = 0; }
   function sync() {
-    if (!visible()) {
-      if (raf) { cancelAnimationFrame(raf); raf = 0; }
-      return;
-    }
+    if (!visible()) { stop(); return; }
     resize();
-    if (reduceMotion?.matches) {
-      if (raf) { cancelAnimationFrame(raf); raf = 0; }
-      draw(1200);
-      return;
-    }
-    if (!raf) {
-      lastFrame = 0;
-      raf = requestAnimationFrame(loop);
-    }
+    if (reduceMotion?.matches || DeckMotion.prefs.calm) { stop(); draw(1200); return; }
+    restAt = performance.now() + 20000;
+    if (!raf && !timer) { lastFrame = 0; raf = requestAnimationFrame(loop); }
   }
 
   host.addEventListener('pointerdown', e => {
-    if (reduceMotion?.matches) return;
+    if (reduceMotion?.matches || DeckMotion.prefs.calm) return;
     const r = host.getBoundingClientRect();
-    pulse = { x: e.clientX - r.left, y: e.clientY - r.top, t: performance.now() * 0.001 };
+    pulse = { x: e.clientX - r.left, y: e.clientY - r.top, t: clock * 0.001 };
+    sync();
   }, { passive: true });
 
   new ResizeObserver(() => {
     resize();
-    if (visible() && reduceMotion?.matches) draw(1200);
+    if (visible()) draw(reduceMotion?.matches ? 1200 : clock);
   }).observe(host);
   if (typeof IntersectionObserver === 'function') {
     new IntersectionObserver(entries => {
@@ -2631,11 +2230,15 @@ const welcomeBg = (function initWelcomeCanvas() {
 })();
 
 async function quickStartSession(agent) {
+  if (agent === 'local') {
+    const v = await data('/local/').catch(() => null);
+    return v && !v.models.some(m => m.task === 'chat') ? openLocal({ task: 'chat' }) : startLocal();
+  }
   const cwd = localStorage.getItem('deck-last-cwd-' + agent) || localStorage.getItem('deck-last-cwd') || current?.cwd || homeDir;
   try {
-    if (window.Android) Android.haptic();
+    DeckMotion.haptic('click');
     toast(t('starting_in', { name: A[agent].name, path: shortPath(cwd) }));
-    const s = await post('/sessions', { agent, cwd, mode: 'local' });
+    const s = await post('/sessions', { agent, cwd, mode: agent === 'claude' ? (config?.claude?.mode || 'local') : 'local' });
     await refresh();
     selectSession(s);
   } catch (err) {
@@ -2687,7 +2290,7 @@ function renderAgentGrid() {
       clearHold();
       holdTimer = setTimeout(() => {
         held = true;
-        if (window.Android) Android.haptic();
+        DeckMotion.haptic('click');
         newSession(k);
       }, 460);
     });
@@ -2699,13 +2302,13 @@ function renderAgentGrid() {
       if (held) { held = false; return; }
       if (e.target.closest('.tile-opts')) {
         e.stopPropagation();
-        if (window.Android) Android.haptic();
+        DeckMotion.haptic('click');
         newSession(k);
         return;
       }
       if (e.target.closest('.tile-live') && b.classList.contains('is-running')) {
         e.stopPropagation();
-        if (window.Android) Android.haptic();
+        DeckMotion.haptic('click');
         list = 'active';
         filter = k;
         $$('.side-tabs button').forEach(x => x.classList.toggle('active', x.dataset.list === 'active'));
@@ -2819,7 +2422,7 @@ async function loadUsage(force = false) {
 }
 if ($('#refresh-usage')) {
   $('#refresh-usage').onclick = () => {
-    if (window.Android) Android.haptic();
+    DeckMotion.haptic('click');
     loadUsage(true);
   };
 }
@@ -3335,7 +2938,7 @@ function renderChat() {
 }
 if ($('#toggle-chat-steps')) {
   $('#toggle-chat-steps').onclick = () => {
-    if (window.Android) Android.haptic();
+    DeckMotion.haptic('click');
     uiPrefs.chatSteps = !uiPrefs.chatSteps;
     saveUiPrefs();
     syncChatStepsToggle();
@@ -3550,7 +3153,10 @@ document.addEventListener('drop', e => { e.preventDefault(); upload([...e.dataTr
 async function refreshGit() {
   try {
     const d = await data(sid() + '/git');
-    $('#git-status').textContent = d.status;
+    const claude = current?.agent === 'claude' && window.DeckClaude?.linkOf?.(current)?.linked;
+    $('#review-code').textContent = t(claude ? 'cm_review' : 'git_review_btn');
+    $('#try-code').hidden = !claude;
+    $('#git-status').textContent = d.status + (d.tooBig ? '\n' + t('cm_diff_big') : d.newFiles ? '\n' + t('cm_diff_new', { n: d.newFiles }) : '');
     $('#diff').innerHTML = d.diff.split('\n').map((l, i) => `
       <button class="diff-line ${l.startsWith('+++') || l.startsWith('---') || l.startsWith('diff') ? 'file' : l.startsWith('+') ? 'add' : l.startsWith('-') ? 'del' : ''}" data-line="${i}">${esc(l) || ' '}</button>`).join('');
     $$('[data-line]').forEach(b => b.onclick = () => {
@@ -3632,7 +3238,9 @@ async function refreshGit() {
   } catch (e) { error(e); }
 }
 $('#refresh-git').onclick = refreshGit;
+$('#try-code').onclick = () => { setView('chat'); window.DeckChat?.composer?.sendDirect?.('/verify'); };
 $('#review-code').onclick = async () => {
+  if (current?.agent === 'claude' && uiPrefs.chatV2 && window.DeckClaude?.linkOf?.(current)?.linked) { window.DeckClaude.review(current); return; }
   if (uiPrefs.chatV2 && window.DeckChat?.isActiveForCurrent?.() && window.DeckChat?.composer) {
     setView('chat');
     await window.DeckChat.composer.sendDirect(t('git_review_prompt'));
@@ -3725,6 +3333,7 @@ function openSessionManage(target = current) {
       <button id="archive-session">${esc(target.archived ? t('manage_unarchive') : t('manage_archive'))}</button>
       ${target.nativeId && target.state === 'ended' ? `<button id="resume-session">${esc(t('manage_resume'))}</button>` : ''}
       <button id="terminal-log">${esc(t('manage_term_log'))}</button>
+      ${target.nativeId && target.agent !== 'shell' ? `<button id="brain-session">${esc(t('brain_show_in'))}</button>` : ''}
       ${uiPrefs.chatV2 && window.DeckChat?.media && target.agent !== 'shell' ? `<button id="gallery-session">${esc(t('manage_gallery'))}</button>` : ''}
       <button id="duplicate-session">${esc(t('manage_duplicate', { name: A[target.agent].name }))}</button>
       <button id="usage-session">${esc(t('manage_usage'))}</button>
@@ -3747,6 +3356,7 @@ function openSessionManage(target = current) {
     $('#sheet-font-val').textContent = currentTermFontSize().toFixed(1) + ' px';
   };
   $('#sheet-term-resync').onclick = () => { closeModal(); if (current) requestTerminalResync(); };
+  if ($('#brain-session')) $('#brain-session').onclick = () => { closeModal(); openBrain(`s:${target.agent}:${target.nativeId}`); };
   $('#rename-session').onclick = () => {
     modal(t('rename_title'), `<form id="rename-form"><label class="form-field">${esc(t('rename_label'))}<input id="rename-value" value="${esc(target.title)}" required></label><div class="form-actions"><button class="btn accent" type="submit">${esc(t('btn_save'))}</button></div></form>`);
     $('#rename-form').onsubmit = async e => {
@@ -3966,14 +3576,16 @@ function detachTermFromDrawer() {
 }
 
 window.deckBack = () => {
+  if (window.DeckTalk?.isOpen && !sheet.isOpen) return window.DeckTalk.back();
+  if (window.DeckLocal?.isOpen && !sheet.isOpen) return window.DeckLocal.back();
+  if (window.DeckBrain?.isOpen && !sheet.isOpen) return window.DeckBrain.back();
   if (window.DeckChat?.annotate?.closeIfOpen?.()) return true;
   if (window.DeckChat?.media?.closeIfOpen?.()) return true;
   if (window.DeckChat?.interact?.closeDrawer?.()) return true;
-  if ($('#modal').open) { closeModal(); return true; }
+  if (sheet.isOpen) { closeModal(); return true; }
   if (focusMode) { setFocusMode(false); return true; }
   if (document.body.classList.contains('has-session') && !document.body.classList.contains('deck-list')) {
-    document.body.classList.add('deck-list');
-    syncPresence();
+    DeckNav.showList();
     return true;
   }
   if (document.body.classList.contains('deck-list')) { home(); return true; }
@@ -3984,6 +3596,7 @@ function applyLanguage(code, { syncServer = true } = {}) {
   if (!window.DeckI18n) return;
   const saved = DeckI18n.setLang(code);
   A.shell.tagline = t('tagline_shell');
+  A.local.vendor = A.local.tagline = t('tagline_local');
   DeckI18n.applyDom();
   if (window.Android && Android.setLanguage) {
     try { Android.setLanguage(saved); } catch {}
@@ -4036,7 +3649,7 @@ async function openSettingsModal() {
   const langs = window.DeckI18n ? DeckI18n.LANGUAGES : [{ code: 'en', name: 'English' }];
   const dictLangs = window.DeckI18n ? DeckI18n.DICTATION_LANGUAGES : [{ code: 'auto', name: '' }];
   const stt = serverSettings?.stt || {
-    provider: config?.stt && config.stt !== 'android-local' ? config.stt : 'android-local',
+    provider: config?.stt || NATIVE_STT,
     model: '',
     endpoint: '',
     language: 'auto',
@@ -4076,6 +3689,51 @@ async function openSettingsModal() {
     </div>
 
     <div class="settings-group">
+      <div class="settings-group-title">${esc(t('mo_group'))}</div>
+      <label class="slider-row"><span>${esc(t('mo_speed'))}<output id="mo-speed-out"></output></span>
+        <input type="range" id="mo-speed" min="0.5" max="1.8" step="0.05" value="${DeckMotion.prefs.speed}"></label>
+      <label class="slider-row"><span>${esc(t('mo_depth'))}<output id="mo-depth-out"></output></span>
+        <input type="range" id="mo-depth" min="0" max="1" step="0.05" value="${DeckMotion.prefs.depth}"></label>
+      <label class="toggle-row">
+        <span>${esc(t('mo_calm'))}<small>${esc(t('mo_calm_sub'))}</small></span>
+        <input type="checkbox" id="mo-calm" ${DeckMotion.prefs.calm ? 'checked' : ''}>
+      </label>
+      <div class="form-field">${esc(t('mo_haptics'))}
+        <div class="seg-control" id="mo-haptics" role="radiogroup">
+          ${['off', 'light', 'full'].map(h => `<button type="button" data-haptics="${h}" class="${DeckMotion.prefs.haptics === h ? 'active' : ''}">${esc(t('mo_haptics_' + h))}</button>`).join('')}
+        </div>
+      </div>
+    </div>
+
+    ${serverSettings?.claude ? `<div class="settings-group">
+      <div class="settings-group-title">Claude Code</div>
+      <p class="form-help">${esc(t('cm_mode_quick'))}</p>
+      ${claudeModeCards(serverSettings.claude.mode)}
+      <label class="toggle-row">
+        <span>${esc(t('cm_guard'))}<small>${esc(t('cm_guard_sub'))}</small></span>
+        <input type="checkbox" id="opt-claude-guard" ${serverSettings.claude.guard ? 'checked' : ''}>
+      </label>
+      <label class="toggle-row">
+        <span>${esc(t('cm_link_opt'))}<small>${esc(t('cm_link_opt_sub'))}</small></span>
+        <input type="checkbox" id="opt-claude-link" ${serverSettings.claude.link ? 'checked' : ''}>
+      </label>
+      <p class="form-help">${esc(t('cm_next_session'))}</p>
+    </div>` : ''}
+
+    ${serverSettings?.brain ? `<div class="settings-group">
+      <div class="settings-group-title">${esc(t('brain_title'))}</div>
+      <label class="toggle-row">
+        <span>${esc(t('brain_opt_index'))}<small>${esc(t('brain_opt_index_sub'))}</small></span>
+        <input type="checkbox" id="opt-brain-index" ${serverSettings.brain.index ? 'checked' : ''}>
+      </label>
+      <label class="toggle-row">
+        <span>${esc(t('brain_opt_cli'))}<small>${esc(t('brain_opt_cli_sub'))}</small></span>
+        <input type="checkbox" id="opt-brain-agents" ${serverSettings.brain.agents ? 'checked' : ''}>
+      </label>
+      <button type="button" class="btn small" id="brain-clear">${esc(t('brain_opt_clear'))}</button>
+    </div>` : ''}
+
+    <div class="settings-group">
       <div class="settings-group-title">${esc(t('settings_chat_group'))}</div>
       <label class="toggle-row">
         <span>${esc(t('opt_chat_v2'))}<small>${esc(t('opt_chat_v2_sub'))}</small></span>
@@ -4104,7 +3762,8 @@ async function openSettingsModal() {
       <form id="stt-form">
         <label class="form-field">${esc(t('stt_provider_label'))}
           <select id="stt-provider">
-            <option value="android-local" ${stt.provider === 'android-local' ? 'selected' : ''}>${esc(t('stt_provider_local'))}</option>
+            <option value="${NATIVE_STT}" ${stt.provider === NATIVE_STT ? 'selected' : ''}>${esc(t('stt_provider_claude'))}</option>
+            <option value="${PHONE_STT}" ${stt.provider === PHONE_STT ? 'selected' : ''}>${esc(t('stt_provider_phone'))}</option>
             <option value="openrouter" ${stt.provider === 'openrouter' ? 'selected' : ''}>${esc(t('stt_provider_openrouter'))}</option>
             <option value="openai" ${stt.provider === 'openai' ? 'selected' : ''}>${esc(t('stt_provider_openai'))}</option>
             <option value="groq" ${stt.provider === 'groq' ? 'selected' : ''}>${esc(t('stt_provider_groq'))}</option>
@@ -4116,7 +3775,12 @@ async function openSettingsModal() {
             ${dictLangs.map(d => `<option value="${esc(d.code)}" ${(stt.language || 'auto') === d.code ? 'selected' : ''}>${esc(d.code === 'auto' ? t('stt_lang_auto') : d.name)}</option>`).join('')}
           </select>
         </label>
-        <div id="stt-cloud-fields" class="stt-cloud-fields" ${stt.provider === 'android-local' ? 'hidden' : ''}>
+        <p class="form-help" id="stt-lang-note" hidden></p>
+        <label class="toggle-row" id="stt-direct-row">
+          <span>${esc(t('opt_dict_direct'))}<small>${esc(t('opt_dict_direct_sub'))}</small></span>
+          <input type="checkbox" id="stt-direct" ${stt.direct !== false ? 'checked' : ''}>
+        </label>
+        <div id="stt-cloud-fields" class="stt-cloud-fields" ${[NATIVE_STT, PHONE_STT].includes(stt.provider) ? 'hidden' : ''}>
           <label class="form-field">
             <span class="key-header">
               <span>${esc(t('stt_apikey_label'))}</span>
@@ -4136,7 +3800,8 @@ async function openSettingsModal() {
           </label>
         </div>
         <p class="form-help" id="stt-mode-help"></p>
-        <p class="form-help">${esc(t('stt_help_privacy'))}</p>
+        <button type="button" class="btn small" id="stt-phone-models" hidden>${esc(t('lo_open'))}</button>
+        <p class="form-help" id="stt-privacy">${esc(t('stt_help_privacy'))}</p>
         <div class="form-actions"><button class="btn accent" type="submit">${esc(t('stt_save_btn'))}</button></div>
       </form>
     </div>
@@ -4207,10 +3872,16 @@ async function openSettingsModal() {
 
   const syncSttFormUI = (providerChanged = false) => {
     const prov = $('#stt-provider').value;
-    const isCloud = prov !== 'android-local';
+    const phone = prov === PHONE_STT, isCloud = prov !== NATIVE_STT && !phone, lang = $('#stt-lang').value;
+    const unsupported = prov === NATIVE_STT && lang !== 'auto' && window.DeckI18n && !DeckI18n.CLAUDE_DICTATION.has(lang);
+    $('#stt-lang-note').hidden = !unsupported;
+    $('#stt-lang-note').textContent = unsupported ? t('dict_lang_unsupported', { lang: $('#stt-lang').selectedOptions[0]?.textContent || lang }) : '';
+    $('#stt-direct-row').hidden = isCloud || phone;
+    $('#stt-phone-models').hidden = !phone;
+    $('#stt-privacy').hidden = phone;
     $('#stt-cloud-fields').hidden = !isCloud;
     $('#stt-endpoint-field').hidden = prov !== 'custom';
-    $('#stt-mode-help').textContent = isCloud ? t('stt_help_cloud') : t('stt_help_local');
+    $('#stt-mode-help').textContent = isCloud ? t('stt_help_cloud') : t(phone ? 'stt_help_phone' : 'stt_help_claude');
     const pInfo = serverSettings?.stt?.providers?.[prov];
     const badgeEl = $('#stt-key-badge');
     const keyInput = $('#stt-apikey');
@@ -4240,6 +3911,8 @@ async function openSettingsModal() {
     $('#stt-apikey').value = '';
     syncSttFormUI(true);
   };
+  $('#stt-lang').onchange = () => syncSttFormUI(false);
+  $('#stt-phone-models').onclick = () => { closeModal(); openLocal({ task: 'listen' }); };
   $('#stt-clear-key').onclick = async () => {
     const prov = $('#stt-provider').value;
     try {
@@ -4248,7 +3921,7 @@ async function openSettingsModal() {
         body: JSON.stringify({ stt: { keyProvider: prov, apiKey: '' } })
       });
       if (config) {
-        config.stt = serverSettings.stt.cloudReady ? serverSettings.stt.provider : 'android-local';
+        config.stt = serverSettings.stt.cloudReady || serverSettings.stt.provider === PHONE_STT ? serverSettings.stt.provider : NATIVE_STT;
         config.sttConfig = serverSettings.stt;
       }
       $('#stt-apikey').value = '';
@@ -4263,19 +3936,20 @@ async function openSettingsModal() {
       stt: {
         provider: prov,
         language: $('#stt-lang').value,
+        direct: $('#stt-direct').checked,
         model: $('#stt-model').value.trim(),
         endpoint: prov === 'custom' ? $('#stt-endpoint').value.trim() : (serverSettings?.stt?.endpoint || '')
       }
     };
     const newKey = $('#stt-apikey').value.trim();
-    if (prov !== 'android-local' && newKey) {
+    if (prov !== NATIVE_STT && prov !== PHONE_STT && newKey) {
       payload.stt.keyProvider = prov;
       payload.stt.apiKey = newKey;
     }
     try {
       serverSettings = await data('/settings', { method: 'PATCH', body: JSON.stringify(payload) });
       if (config) {
-        config.stt = serverSettings.stt.cloudReady ? serverSettings.stt.provider : 'android-local';
+        config.stt = serverSettings.stt.cloudReady || serverSettings.stt.provider === PHONE_STT ? serverSettings.stt.provider : NATIVE_STT;
         config.sttConfig = serverSettings.stt;
       }
       $('#stt-apikey').value = '';
@@ -4324,15 +3998,47 @@ async function openSettingsModal() {
   };
 
   $$('[data-theme-pick]').forEach(btn => btn.onclick = () => {
-    if (window.Android) Android.haptic();
+    DeckMotion.haptic('click');
     applyTheme(btn.dataset.themePick);
     $$('[data-theme-pick]').forEach(x => x.classList.toggle('active', x === btn));
   });
   $('#opt-language').onchange = e => {
-    if (window.Android) Android.haptic();
+    DeckMotion.haptic('click');
     applyLanguage(e.target.value, { syncServer: true });
     openSettingsModal();
   };
+  const motionOut = () => {
+    $('#mo-speed-out').textContent = Math.round(DeckMotion.prefs.speed * 100) + ' %';
+    $('#mo-depth-out').textContent = Math.round(DeckMotion.prefs.depth * 100) + ' %';
+  };
+  motionOut();
+  $('#mo-speed').oninput = e => { setMotion({ speed: Number(e.target.value) }); motionOut(); };
+  $('#mo-depth').oninput = e => { setMotion({ depth: Number(e.target.value) }); motionOut(); };
+  $('#mo-calm').onchange = e => setMotion({ calm: e.target.checked });
+  $$('[data-haptics]').forEach(b => b.onclick = () => {
+    setMotion({ haptics: b.dataset.haptics });
+    DeckMotion.haptic('confirm');
+    $$('[data-haptics]').forEach(x => x.classList.toggle('active', x === b));
+  });
+  const patchClaude = async patch => {
+    try {
+      serverSettings = await data('/settings', { method: 'PATCH', body: JSON.stringify({ claude: patch }) });
+      if (config) config.claude = serverSettings.claude;
+    } catch (err) { error(err); }
+  };
+  $$('#modal-body [data-cmode]').forEach(b => b.onclick = () => {
+    DeckMotion.haptic('tick');
+    $$('#modal-body [data-cmode]').forEach(x => { x.classList.toggle('is-on', x === b); x.setAttribute('aria-checked', String(x === b)); });
+    patchClaude({ mode: b.dataset.cmode });
+  });
+  const patchBrain = async patch => {
+    try { serverSettings = await data('/settings', { method: 'PATCH', body: JSON.stringify({ brain: patch }) }); } catch (err) { error(err); }
+  };
+  if ($('#opt-brain-index')) $('#opt-brain-index').onchange = e => patchBrain({ index: e.target.checked });
+  if ($('#opt-brain-agents')) $('#opt-brain-agents').onchange = e => patchBrain({ agents: e.target.checked });
+  if ($('#brain-clear')) $('#brain-clear').onclick = async () => { try { await data('/brain', { method: 'DELETE' }); toast(t('brain_opt_cleared')); } catch (err) { error(err); } };
+  if ($('#opt-claude-guard')) $('#opt-claude-guard').onchange = e => patchClaude({ guard: e.target.checked });
+  if ($('#opt-claude-link')) $('#opt-claude-link').onchange = e => patchClaude({ link: e.target.checked });
   $('#opt-quickstart').onchange = e => { uiPrefs.quickStart = e.target.checked; saveUiPrefs(); };
   $('#opt-gestures').onchange = e => { uiPrefs.gestures = e.target.checked; saveUiPrefs(); };
   $('#opt-chat-v2').onchange = e => {
@@ -4352,7 +4058,7 @@ async function openSettingsModal() {
     else { chatSignature = ''; renderChat(); }
   };
   $$('[data-chat-font]').forEach(btn => btn.onclick = () => {
-    if (window.Android) Android.haptic();
+    DeckMotion.haptic('click');
     uiPrefs.chatFontSize = Number(btn.dataset.chatFont) || 15;
     saveUiPrefs();
     syncChatV2Mode();
@@ -4375,7 +4081,7 @@ async function openSettingsModal() {
   $('#opt-lockscreen').onchange = syncNotifyPrefs;
   $('#opt-popups').onchange = syncNotifyPrefs;
   $('#test-notify').onclick = async () => {
-    if (window.Android) Android.haptic();
+    DeckMotion.haptic('click');
     if (window.Android && Android.sendTestNotification) Android.sendTestNotification();
     try {
       await post('/notify/test');
@@ -4442,60 +4148,36 @@ window.deckNotifyStateChanged = () => { if ($('#modal').open && $('#theme-picker
 // Wischgesten: Kopfleiste = Sitzung wechseln, Inhalt = Ansicht wechseln
 (function initGestures() {
   const VIEWS = ['chat', 'terminal', 'files', 'changes', 'preview'];
-  function attachSwipe(el, onSwipe, opts = {}) {
-    if (!el) return;
-    let start = null;
-    el.addEventListener('touchstart', e => {
-      if (!uiPrefs.gestures || !current || e.touches.length !== 1) { start = null; return; }
-      if (!getSelection().isCollapsed) { start = null; return; }
-      if (opts.skipScrollable) {
-        let node = e.target;
-        while (node && node !== el) {
-          if (node.scrollWidth > node.clientWidth + 8 && ['PRE', 'CODE', 'TABLE', 'TEXTAREA', 'INPUT'].includes(node.tagName)) {
-            start = null;
-            return;
-          }
-          if (node.id === 'diff' || node.id === 'session-strip') { start = null; return; }
-          node = node.parentElement;
-        }
-      }
-      const t = e.touches[0];
-      start = { x: t.clientX, y: t.clientY, time: Date.now() };
-    }, { passive: true });
-    el.addEventListener('touchend', e => {
-      if (!start || !uiPrefs.gestures || e.changedTouches.length !== 1) { start = null; return; }
-      const t = e.changedTouches[0];
-      const dx = t.clientX - start.x;
-      const dy = t.clientY - start.y;
-      const dtMs = Date.now() - start.time;
-      start = null;
-      if (dtMs > 550) return;
-      const minDx = opts.minDx || 78;
-      if (Math.abs(dx) >= minDx && Math.abs(dx) > Math.abs(dy) * 1.85) {
-        onSwipe(dx < 0 ? 1 : -1);
-      }
-    }, { passive: true });
+  /** Sitzungsliste zeigen oder schließen. Die Bewegung dazu macht DeckNav, hier steht nur der Zustand. */
+  function setList(open) {
+    document.body.classList.toggle('deck-list', open);
+    document.body.classList.remove('chat-compact');
+    welcomeBg.sync();
+    syncPresence();
+    renderSessions();
+    syncNativeBrowserLayout();
   }
-
-  attachSwipe($('.workspace-head'), dir => {
-    const active = sessions.filter(s => !s.archived && s.state === 'running');
-    if (active.length < 2) return;
-    const idx = active.findIndex(s => s.id === current?.id);
-    if (idx < 0) return;
-    const next = active[(idx + dir + active.length) % active.length];
-    if (window.Android) Android.haptic();
-    selectSession(next);
-  }, { minDx: 56 });
-
-  attachSwipe($('#view-content'), dir => {
-    if (focusMode) return;
-    const availViews = current?.agent === 'shell' ? VIEWS.filter(x => x !== 'chat') : VIEWS;
-    const idx = availViews.indexOf(view);
-    const nextIdx = idx + dir;
-    if (nextIdx < 0 || nextIdx >= availViews.length) return;
-    if (window.Android) Android.haptic();
-    setView(availViews[nextIdx]);
-  }, { minDx: 82, skipScrollable: true });
+  DeckNav.init({
+    gestures: () => uiPrefs.gestures,
+    current: () => current,
+    view: () => view,
+    views: () => (current?.agent === 'shell' ? VIEWS.filter(v => v !== 'chat') : VIEWS),
+    setView,
+    markTab: v => $$('#view-tabs button').forEach(b => {
+      b.classList.toggle('active', b.dataset.view === v);
+      if (b.dataset.view !== v) return;
+      const n = b.parentElement, l = b.offsetLeft;
+      if (l < n.scrollLeft || l + b.offsetWidth > n.scrollLeft + n.clientWidth) n.scrollTo({ left: l - 24, behavior: 'smooth' });
+    }),
+    focus: () => focusMode,
+    layout: syncNativeBrowserLayout,
+    dropTouch: () => { dt.touch = null; },
+    renderList: () => renderSessions(),
+    setList,
+    running: () => sessions.filter(s => !s.archived && s.state === 'running'),
+    headHtml: s => `<span class="session-avatar" style="color:${A[s.agent].color}">${agentIcon(s.agent)}</span><span class="grow"><b>${esc(s.title)}</b><small>${esc(shortPath(s.cwd))}</small></span>`,
+    select: s => selectSession(s)
+  });
 })();
 
 $('#retry').onclick = connect;
@@ -4510,10 +4192,7 @@ window.deckServiceReady = () => { toast(t('toast_service_ready')); connect(); };
 
 document.addEventListener('visibilitychange', () => {
   syncPresence({ keepalive: document.hidden });
-  if (document.hidden && (dictKeepListening || recording)) {
-    dictKeepListening = false;
-    clearJsContinuousTimers();
-  }
+  if (document.hidden) window.deckAppHidden?.();        // das Mikrofon hört im Hintergrund nie weiter zu
   if (!document.hidden) {
     refresh();
     if (!ws || ws.readyState > 1) {
@@ -4608,20 +4287,39 @@ window.DeckApp = {
   fetchChatBlob,
   perfHud,
   copy,
-  triggerDictation,
   triggerLiveVoice,
   toggleLiveVoiceMute,
   stopVoiceSession,
-  stopDictationKeepText,
   isLiveVoiceActive,
   isLiveVoiceConnecting,
   getServerVoiceState: () => serverVoiceState,
+  onMicPermission: granted => {
+    if (!liveAsked || liveGranted) return false;
+    if (granted) startLiveKey();
+    else { endLiveWait(); refreshLiveVoice(); toast(t('dict_err_permission')); }
+    return true;
+  },
+  cloudDictation,
+  voicePlace,
+  onDictation,
+  insertIntoSession,
+  composerDictation: (...args) => window.DeckChat?.composer?.dictation?.(...args),
+  composerSubmit: id => window.DeckChat?.composer?.submit?.(id),
+  hoverSend: on => window.DeckChat?.composer?.hoverSend?.(on),
   getCurrent: () => current,
   getView: () => view,
   getAgents: () => A,
   getConfig: () => config,
   getUiPrefs: () => uiPrefs,
   saveUiPrefs,
+  openSession,
+  newSession,
+  openBrain,
+  openLocal,
+  openTalk,
+  startLocal,
+  talkLang: () => { const l = (serverSettings?.stt || config?.sttConfig)?.language; return l && l !== 'auto' ? l : ''; },
+  onBrain: () => { syncNativeBrowserLayout(); welcomeBg.sync(); syncPresence(); },
   sendWs: msg => {
     if (wsReady && ws?.readyState === 1) {
       ws.send(JSON.stringify(msg));

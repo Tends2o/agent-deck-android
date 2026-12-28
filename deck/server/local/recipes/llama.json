@@ -1,0 +1,44 @@
+{
+  "schema": 1,
+  "id": "llama",
+  "name": "llama.cpp",
+  "home": "https://github.com/ggml-org/llama.cpp",
+  "license": "MIT",
+  "formats": ["gguf"],
+  "source": {
+    "repo": "ggml-org/llama.cpp",
+    "pointer": "nightly-tag.txt",
+    "tag": "^b\\d+$",
+    "asset": "^llama-.+-bin-android-arm64\\.tar\\.gz$"
+  },
+  "keep": ["^LICENSE", "^llama-server$", "^libllama(-common|-server-impl)?\\.so$", "^libmtmd\\.so$", "^libggml(-base|-cpu.*)?\\.so$"],
+  "env": { "LD_LIBRARY_PATH": "{root}" },
+  "check": { "cmd": ["{root}/llama-server", "--version"], "expect": "version" },
+  "archIn": "libllama.so",
+  "kinds": [
+    {
+      "id": "embed", "task": "embed", "mode": "server", "arch": "(bert|embedding|^t5encoder)", "name": "(embed|(^|[-_/])(bge|e5|gte|minilm)[-_])", "notName": "rerank",
+      "files": { "model": "\\.gguf$" },
+      "cmd": ["{root}/llama-server", "-m", "{model}", "--host", "{socket}", "-c", "{ctx}", "-b", "{ctx}", "-ub", "{ctx}", "-t", "{threads}", "-np", "1", "--embeddings", "--no-ui", "--offline", "--alias", "{id}"],
+      "ctx": 2048, "health": "/health",
+      "paths": ["/v1/embeddings"],
+      "try": { "path": "/v1/embeddings", "body": { "input": "Hello" }, "expect": "embedding" }
+    },
+    {
+      "id": "rerank", "task": "rerank", "mode": "server", "name": "rerank",
+      "files": { "model": "\\.gguf$" },
+      "cmd": ["{root}/llama-server", "-m", "{model}", "--host", "{socket}", "-c", "{ctx}", "-b", "{ctx}", "-ub", "{ctx}", "-t", "{threads}", "-np", "1", "--rerank", "--no-ui", "--offline", "--alias", "{id}"],
+      "ctx": 2048, "health": "/health",
+      "paths": ["/v1/rerank"],
+      "try": { "path": "/v1/rerank", "body": { "query": "fruit", "documents": ["apple", "car"] }, "expect": "relevance_score" }
+    },
+    {
+      "id": "chat", "task": "chat", "mode": "server",
+      "files": { "model": "\\.gguf$", "mmproj": "?mmproj.*\\.gguf$" },
+      "cmd": ["{root}/llama-server", "-m", "{model}", ["--mmproj", "{mmproj}", "--image-max-tokens", "512"], "--host", "{socket}", "-c", "{ctx}", "-t", "{threads}", "-np", "1", "--cache-ram", "256", "--reasoning", "{reasoning}", "--jinja", "--no-ui", "--offline", "--alias", "{id}"],
+      "ctx": 8192, "health": "/health",
+      "paths": ["/v1/chat/completions", "/v1/completions", "/v1/responses", "/v1/messages", "/v1/messages/count_tokens"],
+      "try": { "path": "/v1/chat/completions", "body": { "messages": [{ "role": "user", "content": "Name three colours." }], "max_tokens": 32, "temperature": 0 }, "expect": "choices", "speed": "timings.predicted_per_second" }
+    }
+  ]
+}

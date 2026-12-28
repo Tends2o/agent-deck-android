@@ -133,9 +133,27 @@ export function recordScreenSample(old, s, { hash, parsed, paneCommand = '', now
   };
 }
 
+/** Mit Leitung zu Claude Code (link.mjs) steht der Zustand fest; der Bildschirm liefert dann nur noch den Statustext. */
+export function linkedView(s, v, now = Date.now()) {
+  const l = s?.rt?.link;
+  if (!l) return v;
+  const busy = l.status === 'busy';
+  return {
+    ...(v || {}),
+    busy, shellBusy: false, input: l.status === 'waiting', uiOverlay: l.waitingFor === 'dialog open',
+    hadBusy: !!l.busyAt, firstBusyAt: l.busyAt, lastBusyAt: busy ? now : l.idleAt || l.at, busyEndedAt: busy ? 0 : l.idleAt || l.at,
+    changeCount: 0, firstChangeAt: 0, lastChangeAt: 0,
+    workingSince: busy ? l.busyAt : 0, changed: l.at, since: l.at
+  };
+}
+
 export function computeSessionState(s, v, now = Date.now()) {
   let state = 'ended';
-  if (s.state === 'running') {
+  const l = s.rt?.link;
+  if (s.state === 'running' && l) {
+    state = l.status === 'busy' ? 'working' : l.status === 'waiting' ? 'input' : 'idle';
+    v = linkedView(s, v, now);
+  } else if (s.state === 'running') {
     if (v?.input) {
       state = 'input';
     } else {
@@ -281,6 +299,7 @@ function absorbWorkMetrics(track, v) {
  */
 export function stepSessionTransition(track, s, v, { now = Date.now(), beingViewed = false } = {}) {
   const live = computeSessionState(s, v, now);
+  v = linkedView(s, v, now);
   if (beingViewed) {
     s.lastViewedAt = now;
   }

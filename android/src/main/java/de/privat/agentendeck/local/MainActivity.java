@@ -3,6 +3,7 @@ package de.privat.agentendeck.local;
 import android.app.Activity;
 import android.app.DownloadManager;
 import android.app.NotificationManager;
+import android.app.PendingIntent;
 import android.appwidget.AppWidgetManager;
 import android.content.ClipData;
 import android.content.ClipboardManager;
@@ -10,6 +11,7 @@ import android.content.ComponentName;
 import android.content.Context;
 import android.content.Intent;
 import android.content.SharedPreferences;
+import android.content.res.Configuration;
 import android.graphics.Bitmap;
 import android.graphics.BitmapFactory;
 import android.graphics.Color;
@@ -26,10 +28,8 @@ import android.os.VibrationEffect;
 import android.os.Vibrator;
 import android.os.VibratorManager;
 import android.provider.Settings;
-import android.speech.RecognitionListener;
-import android.speech.RecognizerIntent;
-import android.speech.SpeechRecognizer;
 import android.util.Base64;
+import android.view.HapticFeedbackConstants;
 import android.view.View;
 import android.view.WindowInsets;
 import android.view.WindowInsetsController;
@@ -57,45 +57,28 @@ import java.net.URL;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
 import java.nio.charset.StandardCharsets;
-import java.util.ArrayList;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import org.json.JSONObject;
+import org.mozilla.geckoview.GeckoResult;
 
 public final class MainActivity extends Activity {
-    private static final int BG_COLOR = -16185077;
     private static volatile boolean foreground;
     private File captureFile;
     private ValueCallback<Uri[]> chooser;
     private ValueCallback<Uri[]> browserChooser;
-    private LocalMicBridge micBridge;
+    private GeckoResult<Intent> geckoActivityResult;
     private NativeBrowserView nativeBrowser;
     private NativeBrowserBridge browserBridge;
     private volatile String pendingSession;
     private SharedPreferences prefs;
     private AudioRecord recorder;
     private volatile boolean recording;
-    private SpeechRecognizer speechRecognizer;
     private volatile boolean transcribing;
     private WebView web;
-    private volatile String pendingVoiceMode = "local";
+    private FrameLayout root;
     private volatile String pendingVoiceLang = "auto";
-    private volatile String pendingBridgeKey = null;
-    private final Handler mainHandler = new Handler(Looper.getMainLooper());
-    private volatile boolean voiceKeepListening;
     private volatile boolean voiceCancelling;
-    private volatile boolean voiceSegmentActive;
-    private final StringBuilder voiceAccumulated = new StringBuilder();
-    private String voiceLastPartial = "";
-    private long voiceStartedAt;
-    private long voiceLastSpeechAt;
-    private Runnable voiceRestartTask;
-    private Runnable voiceStopFallbackTask;
-    private static final long VOICE_SILENCE_AUTO_STOP_MS = 25000L;
-    private static final long VOICE_MAX_DURATION_MS = 300000L;
-    private static final long VOICE_SPEECH_COMPLETE_SILENCE_MS = 6000L;
-    private static final long VOICE_SPEECH_POSSIBLE_SILENCE_MS = 6000L;
-    private static final long VOICE_SPEECH_MIN_LENGTH_MS = 60000L;
     private final ExecutorService io = Executors.newFixedThreadPool(3);
 
     static boolean isForeground() {
@@ -124,14 +107,21 @@ public final class MainActivity extends Activity {
         super.onCreate(bundle);
         this.prefs = migratedPrefs(this);
         this.pendingSession = widgetSession(getIntent());
-        this.micBridge = new LocalMicBridge(new LocalMicBridge.Listener() {
+        MicHub hub = MicHub.get(this);
+        hub.setUi(new MicHub.Ui() {
             @Override
-            public final void onState(boolean z, int i) {
-                MainActivity.this.m33lambda$onCreate$0$deprivatagentendecklocalMainActivity(z, i);
+            public void onMicLevel(float level) {
+                js("window.deckMic&&window.deckMic(" + level + ")");
+            }
+
+            @Override
+            public void onMicState(boolean recording, String purpose) {
+                js("window.deckMicState&&window.deckMicState(" + recording + "," + JSONObject.quote(purpose) + ")");
             }
         });
+        hub.start();
         this.web = new WebView(this);
-        this.web.setBackgroundColor(BG_COLOR);
+        this.web.setBackgroundColor(themeColor(this.prefs.getString("theme", "")));
         WebSettings settings = this.web.getSettings();
         settings.setJavaScriptEnabled(true);
         settings.setDomStorageEnabled(true);
@@ -217,7 +207,8 @@ public final class MainActivity extends Activity {
             }
         });
         FrameLayout frameLayout = new FrameLayout(this);
-        frameLayout.setBackgroundColor(BG_COLOR);
+        frameLayout.setBackgroundColor(themeColor(this.prefs.getString("theme", "")));
+        this.root = frameLayout;
         frameLayout.addView(this.web, new FrameLayout.LayoutParams(-1, -1));
         this.nativeBrowser = new NativeBrowserView(this, new NativeBrowserView.Host() {
             @Override
@@ -275,11 +266,34 @@ public final class MainActivity extends Activity {
             public void onHaptic() {
                 new Native().haptic();
             }
+
+            @Override
+            public GeckoResult<Intent> onStartIntentSenderForResult(PendingIntent pendingIntent) {
+                final GeckoResult<Intent> result = new GeckoResult<>();
+                if (pendingIntent == null) {
+                    result.completeExceptionally(new IllegalArgumentException("PendingIntent is null"));
+                    return result;
+                }
+                MainActivity.this.runOnUiThread(() -> {
+                    if (MainActivity.this.geckoActivityResult != null) {
+                        MainActivity.this.geckoActivityResult.completeExceptionally(new IllegalStateException("Superseded"));
+                    }
+                    MainActivity.this.geckoActivityResult = result;
+                    try {
+                        MainActivity.this.startIntentSenderForResult(pendingIntent.getIntentSender(), 33, null, 0, 0, 0);
+                    } catch (Throwable e) {
+                        MainActivity.this.geckoActivityResult = null;
+                        result.completeExceptionally(e);
+                    }
+                });
+                return result;
+            }
         });
         frameLayout.addView(this.nativeBrowser, new FrameLayout.LayoutParams(-1, -1));
         this.browserBridge = new NativeBrowserBridge(this, this.nativeBrowser);
         this.browserBridge.start();
         setContentView(frameLayout);
+        applyNativeTheme(this.prefs.getString("theme", "dark"));
         try {
             if (Build.VERSION.SDK_INT >= 30) {
                 getWindow().setDecorFitsSystemWindows(false);
@@ -308,10 +322,6 @@ public final class MainActivity extends Activity {
     protected void onStart() {
         super.onStart();
         foreground = true;
-    }
-
-    /* synthetic */ void m33lambda$onCreate$0$deprivatagentendecklocalMainActivity(boolean z, int i) {
-        js("window.deckMicActive&&window.deckMicActive(" + z + "," + i + ")");
     }
 
     /* synthetic */ void m34lambda$onCreate$1$deprivatagentendecklocalMainActivity(String str, String str2, String str3, String str4, long j) {
@@ -382,9 +392,11 @@ public final class MainActivity extends Activity {
         }
         startEngine(this);
         boolean zIsHealthy = isHealthy(str, 350);
-        for (int i = 0; i < 120 && !zIsHealthy; i++) {
+        long since = SystemClock.elapsedRealtime();
+        while (!zIsHealthy && SystemClock.elapsedRealtime() - since < 32000L) {
             try {
-                Thread.sleep(250L);
+                // Der Server ist meist nach einer guten Sekunde da; dann soll nichts mehr unnötig warten.
+                Thread.sleep(SystemClock.elapsedRealtime() - since < 4000L ? 60L : 250L);
                 zIsHealthy = isHealthy(str, 300);
             } catch (InterruptedException e) {
             }
@@ -550,30 +562,45 @@ public final class MainActivity extends Activity {
 
         @JavascriptInterface
         public void haptic() {
-            MainActivity.this.runOnUiThread(new Runnable() {
-                @Override
-                public final void run() {
-                    Native.this.m43lambda$haptic$0$deprivatagentendecklocalMainActivity$Native();
-                }
-            });
+            hapticKind("click");
         }
 
-        /* synthetic */ void m43lambda$haptic$0$deprivatagentendecklocalMainActivity$Native() {
+        /**
+         * Fühlbare Rückmeldung nach Bedeutung: tick (Raster), click (gewechselt), arm/disarm (Schwelle erreicht/verlassen),
+         * heavy (Löschen, STOPP), confirm/reject (gelungen/nicht möglich).
+         */
+        @JavascriptInterface
+        public void hapticKind(final String kind) {
+            MainActivity.this.runOnUiThread(() -> performHaptic(kind));
+        }
+
+        private void performHaptic(String kind) {
             try {
-                int i = Build.VERSION.SDK_INT;
-                MainActivity mainActivity = MainActivity.this;
-                if (i >= 31) {
-                    VibratorManager vibratorManager = (VibratorManager) mainActivity.getSystemService("vibrator_manager");
-                    if (vibratorManager != null) {
-                        vibratorManager.getDefaultVibrator().vibrate(VibrationEffect.createOneShot(18L, -1));
-                    }
+                int feedback = 0;
+                if (Build.VERSION.SDK_INT >= 34 && "arm".equals(kind)) feedback = HapticFeedbackConstants.GESTURE_THRESHOLD_ACTIVATE;
+                else if (Build.VERSION.SDK_INT >= 34 && "disarm".equals(kind)) feedback = HapticFeedbackConstants.GESTURE_THRESHOLD_DEACTIVATE;
+                else if (Build.VERSION.SDK_INT >= 30 && "confirm".equals(kind)) feedback = HapticFeedbackConstants.CONFIRM;
+                else if (Build.VERSION.SDK_INT >= 30 && "reject".equals(kind)) feedback = HapticFeedbackConstants.REJECT;
+                if (feedback != 0 && MainActivity.this.web != null && MainActivity.this.web.performHapticFeedback(feedback)) return;
+                Vibrator vibrator;
+                if (Build.VERSION.SDK_INT >= 31) {
+                    VibratorManager manager = (VibratorManager) MainActivity.this.getSystemService("vibrator_manager");
+                    vibrator = manager == null ? null : manager.getDefaultVibrator();
                 } else {
-                    Vibrator vibrator = (Vibrator) mainActivity.getSystemService("vibrator");
-                    if (vibrator != null) {
-                        vibrator.vibrate(VibrationEffect.createOneShot(18L, -1));
-                    }
+                    vibrator = (Vibrator) MainActivity.this.getSystemService("vibrator");
                 }
-            } catch (Throwable th) {
+                if (vibrator == null) return;
+                VibrationEffect effect;
+                if (Build.VERSION.SDK_INT >= 29) {
+                    int id = VibrationEffect.EFFECT_CLICK;
+                    if ("tick".equals(kind) || "arm".equals(kind) || "disarm".equals(kind)) id = VibrationEffect.EFFECT_TICK;
+                    else if ("heavy".equals(kind) || "reject".equals(kind)) id = VibrationEffect.EFFECT_HEAVY_CLICK;
+                    effect = VibrationEffect.createPredefined(id);
+                } else {
+                    effect = VibrationEffect.createOneShot("tick".equals(kind) ? 8L : 18L, -1);
+                }
+                vibrator.vibrate(effect);
+            } catch (Throwable ignored) {
             }
         }
 
@@ -627,46 +654,36 @@ public final class MainActivity extends Activity {
             });
         }
 
+        /**
+         * Mikrofon für ein Diktat sofort öffnen (die Spracherkennung darf später dazukommen).
+         * Antwort: "ok", "ask" – die Berechtigung wird gerade erfragt – oder "none".
+         */
         @JavascriptInterface
-        public void startMicBridge(final String str) {
-            MainActivity.this.runOnUiThread(new Runnable() {
-                @Override
-                public final void run() {
-                    Native.this.m48x27a09232(str);
+        public String micArm(String id) {
+            MicHub hub = MicHub.get(MainActivity.this);
+            if (!hub.hasPermission()) {
+                micPermission();
+                return "ask";
+            }
+            hub.start();
+            return hub.arm(id) ? "ok" : "none";
+        }
+
+        @JavascriptInterface
+        public void micDisarm(String id) {
+            MicHub.get(MainActivity.this).disarm(id);
+        }
+
+        /** Stellt nur die Berechtigung sicher und meldet sich mit window.deckMicPermission(true|false). */
+        @JavascriptInterface
+        public void micPermission() {
+            MainActivity.this.runOnUiThread(() -> {
+                if (MicHub.get(MainActivity.this).hasPermission()) {
+                    js("window.deckMicPermission&&window.deckMicPermission(true)");
+                } else {
+                    MainActivity.this.requestPermissions(new String[]{"android.permission.RECORD_AUDIO"}, 42);
                 }
             });
-        }
-
-        /* synthetic */ void m48x27a09232(String str) {
-            int iCheckSelfPermission = MainActivity.this.checkSelfPermission("android.permission.RECORD_AUDIO");
-            MainActivity mainActivity = MainActivity.this;
-            if (iCheckSelfPermission != 0) {
-                mainActivity.pendingBridgeKey = str;
-                MainActivity.this.requestPermissions(new String[]{"android.permission.RECORD_AUDIO"}, 42);
-            } else {
-                mainActivity.launchMicBridge(str);
-            }
-        }
-
-        /* synthetic */ void m50xfea38e79() {
-            if (MainActivity.this.micBridge != null) {
-                MainActivity.this.micBridge.stop();
-            }
-        }
-
-        @JavascriptInterface
-        public void stopMicBridge() {
-            MainActivity.this.io.execute(new Runnable() {
-                @Override
-                public final void run() {
-                    Native.this.m50xfea38e79();
-                }
-            });
-        }
-
-        @JavascriptInterface
-        public void wakeVoiceBridge(String str) {
-            startMicBridge(str);
         }
 
         @JavascriptInterface
@@ -787,73 +804,30 @@ public final class MainActivity extends Activity {
             }
         }
 
-        @JavascriptInterface
-        public void startRecording() {
-            startRecording("local", "auto");
-        }
-
-        @JavascriptInterface
-        public void startRecording(String str) {
-            startRecording(str, "auto");
-        }
-
+        /** Aufnahme für einen eigenen Cloud-Anbieter (Einstellungen → Diktieren). */
         @JavascriptInterface
         public void startRecording(String mode, String lang) {
-            boolean isCloud = "cloud".equals(mode) || "openrouter".equals(mode);
-            MainActivity.this.pendingVoiceMode = isCloud ? "cloud" : "local";
             MainActivity.this.pendingVoiceLang = (lang == null || lang.trim().isEmpty()) ? "auto" : lang.trim();
-            MainActivity.this.runOnUiThread(new Runnable() {
-                @Override
-                public final void run() {
-                    Native.this.m49x8ce4790f();
+            MainActivity.this.runOnUiThread(() -> {
+                if (MainActivity.this.recording || MainActivity.this.transcribing) return;
+                if (!MicHub.get(MainActivity.this).hasPermission()) {
+                    MainActivity.this.requestPermissions(new String[]{"android.permission.RECORD_AUDIO"}, 40);
+                } else {
+                    MainActivity.this.recordCloud();
                 }
             });
-        }
-
-        /* synthetic */ void m49x8ce4790f() {
-            if (MainActivity.this.recording || MainActivity.this.transcribing) {
-                return;
-            }
-            int iCheckSelfPermission = MainActivity.this.checkSelfPermission("android.permission.RECORD_AUDIO");
-            MainActivity mainActivity = MainActivity.this;
-            if (iCheckSelfPermission != 0) {
-                mainActivity.requestPermissions(new String[]{"android.permission.RECORD_AUDIO"}, 40);
-            } else {
-                mainActivity.beginVoice();
-            }
-        }
-
-        @JavascriptInterface
-        public boolean supportsContinuousVoice() {
-            return true;
         }
 
         @JavascriptInterface
         public void stopRecording() {
-            MainActivity.this.voiceKeepListening = false;
             MainActivity.this.voiceCancelling = false;
-            if (MainActivity.this.recorder != null) {
-                MainActivity.this.recording = false;
-            }
-            MainActivity.this.runOnUiThread(new Runnable() {
-                @Override
-                public final void run() {
-                    MainActivity.this.stopLocalSpeechOnUi();
-                }
-            });
+            MainActivity.this.recording = false;
         }
 
         @JavascriptInterface
         public void cancelRecording() {
-            MainActivity.this.voiceKeepListening = false;
             MainActivity.this.voiceCancelling = true;
             MainActivity.this.recording = false;
-            MainActivity.this.runOnUiThread(new Runnable() {
-                @Override
-                public final void run() {
-                    MainActivity.this.cancelLocalSpeechOnUi();
-                }
-            });
         }
 
         @JavascriptInterface
@@ -991,14 +965,24 @@ public final class MainActivity extends Activity {
         }
     }
 
+    private static int themeColor(String mode) {
+        return "light".equals(mode) ? Color.parseColor("#F6F6F3") : "amoled".equals(mode) ? Color.BLACK : Color.parseColor("#08080A");
+    }
+
     void applyNativeTheme(String mode) {
         boolean light = "light".equals(mode);
-        int bg = light ? Color.parseColor("#F6F6F3") : ("amoled".equals(mode) ? Color.BLACK : Color.parseColor("#08080A"));
+        if (mode != null && !mode.equals(this.prefs.getString("theme", ""))) {
+            this.prefs.edit().putString("theme", mode).apply();
+        }
+        int bg = themeColor(mode);
         try {
             getWindow().setStatusBarColor(bg);
             getWindow().setNavigationBarColor(bg);
             if (this.web != null) {
                 this.web.setBackgroundColor(bg);
+            }
+            if (this.root != null) {
+                this.root.setBackgroundColor(bg);
             }
             if (this.nativeBrowser != null) {
                 this.nativeBrowser.applyTheme(mode);
@@ -1020,309 +1004,11 @@ public final class MainActivity extends Activity {
         }
     }
 
-    public void beginVoice() {
-        this.voiceCancelling = false;
-        if ("cloud".equals(this.pendingVoiceMode) || "openrouter".equals(this.pendingVoiceMode)) {
-            recordCloud();
-        } else {
-            startLocalSpeechRecognizer();
-        }
-    }
-
-    private static String joinVoiceText(String base, String add) {
-        String a = base == null ? "" : base.trim();
-        String b = add == null ? "" : add.trim();
-        if (a.isEmpty()) return b;
-        if (b.isEmpty()) return a;
-        if (b.matches("^[.,!?;:)\\]}].*")) return a + b;
-        return a + " " + b;
-    }
-
-    private void appendVoiceAccumulated(String segment) {
-        String clean = segment == null ? "" : segment.trim();
-        if (clean.isEmpty()) return;
-        String joined = joinVoiceText(this.voiceAccumulated.toString(), clean);
-        this.voiceAccumulated.setLength(0);
-        this.voiceAccumulated.append(joined);
-    }
-
-    private void clearVoiceTimers() {
-        if (this.voiceRestartTask != null) {
-            this.mainHandler.removeCallbacks(this.voiceRestartTask);
-            this.voiceRestartTask = null;
-        }
-        if (this.voiceStopFallbackTask != null) {
-            this.mainHandler.removeCallbacks(this.voiceStopFallbackTask);
-            this.voiceStopFallbackTask = null;
-        }
-    }
-
-    private void destroySpeechRecognizerQuietly() {
-        if (this.speechRecognizer != null) {
-            try {
-                this.speechRecognizer.destroy();
-            } catch (Exception ignored) {
-            }
-            this.speechRecognizer = null;
-        }
-    }
-
-    private void finishLocalVoice(boolean commitText, String errorMsg) {
-        clearVoiceTimers();
-        this.voiceKeepListening = false;
-        this.voiceSegmentActive = false;
-        this.recording = false;
-        String combined = joinVoiceText(this.voiceAccumulated.toString(), this.voiceLastPartial);
-        this.voiceAccumulated.setLength(0);
-        this.voiceLastPartial = "";
-        destroySpeechRecognizerQuietly();
-        boolean cancelled = this.voiceCancelling || !commitText;
-        this.voiceCancelling = false;
-        if (cancelled) {
-            voice("idle", "");
-        } else if (!combined.isEmpty()) {
-            voice("text", combined);
-        } else if (errorMsg != null && !errorMsg.isEmpty()) {
-            voice("error", errorMsg);
-        } else {
-            voice("error", DeckStrings.t(this, "no_speech_detected"));
-        }
-    }
-
-    private void scheduleNextSpeechSegment(long delayMs) {
-        clearVoiceTimers();
-        if (!this.voiceKeepListening || this.voiceCancelling || !foreground) {
-            return;
-        }
-        this.voiceRestartTask = () -> {
-            this.voiceRestartTask = null;
-            if (this.voiceKeepListening && !this.voiceCancelling && foreground) {
-                startLocalSpeechSegment();
-            }
-        };
-        this.mainHandler.postDelayed(this.voiceRestartTask, delayMs);
-    }
-
-    private Intent buildSpeechIntent() {
-        Intent intent = new Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH);
-        intent.putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM);
-        intent.putExtra(RecognizerIntent.EXTRA_LANGUAGE, DeckStrings.bcp47(this, this.pendingVoiceLang));
-        intent.putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, true);
-        intent.putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 1);
-        intent.putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_COMPLETE_SILENCE_LENGTH_MILLIS, VOICE_SPEECH_COMPLETE_SILENCE_MS);
-        intent.putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_POSSIBLY_COMPLETE_SILENCE_LENGTH_MILLIS, VOICE_SPEECH_POSSIBLE_SILENCE_MS);
-        intent.putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_MINIMUM_LENGTH_MILLIS, VOICE_SPEECH_MIN_LENGTH_MS);
-        return intent;
-    }
-
-    void stopLocalSpeechOnUi() {
-        if (this.recorder != null) {
-            return;
-        }
-        if (this.voiceRestartTask != null) {
-            this.mainHandler.removeCallbacks(this.voiceRestartTask);
-            this.voiceRestartTask = null;
-        }
-        if (this.speechRecognizer != null && this.voiceSegmentActive) {
-            voice("transcribing", "");
-            try {
-                this.speechRecognizer.stopListening();
-            } catch (Exception ignored) {
-                finishLocalVoice(true, null);
-                return;
-            }
-            if (this.voiceStopFallbackTask != null) {
-                this.mainHandler.removeCallbacks(this.voiceStopFallbackTask);
-            }
-            this.voiceStopFallbackTask = () -> {
-                this.voiceStopFallbackTask = null;
-                if (this.recording || this.voiceSegmentActive || this.voiceAccumulated.length() > 0 || !this.voiceLastPartial.isEmpty()) {
-                    finishLocalVoice(true, null);
-                }
-            };
-            this.mainHandler.postDelayed(this.voiceStopFallbackTask, 1400L);
-        } else if (this.recording || this.voiceAccumulated.length() > 0 || !this.voiceLastPartial.isEmpty()) {
-            finishLocalVoice(true, null);
-        }
-    }
-
-    void cancelLocalSpeechOnUi() {
-        clearVoiceTimers();
-        if (this.speechRecognizer != null) {
-            try {
-                this.speechRecognizer.cancel();
-            } catch (Exception ignored) {
-            }
-        }
-        finishLocalVoice(false, null);
-    }
-
-    private void startLocalSpeechRecognizer() {
-        if (this.recording || this.transcribing) {
-            return;
-        }
-        if (!SpeechRecognizer.isRecognitionAvailable(this)) {
-            voice("error", DeckStrings.t(this, "no_speech_avail"));
-            return;
-        }
-        clearVoiceTimers();
-        this.voiceAccumulated.setLength(0);
-        this.voiceLastPartial = "";
-        this.voiceCancelling = false;
-        this.voiceKeepListening = true;
-        long now = SystemClock.elapsedRealtime();
-        this.voiceStartedAt = now;
-        this.voiceLastSpeechAt = now;
-        this.recording = true;
-        voice("recording", "");
-        startLocalSpeechSegment();
-    }
-
-    private void startLocalSpeechSegment() {
-        try {
-            if (this.speechRecognizer == null) {
-                this.speechRecognizer = SpeechRecognizer.createSpeechRecognizer(this);
-                this.speechRecognizer.setRecognitionListener(new RecognitionListener() {
-                    @Override
-                    public void onReadyForSpeech(Bundle bundle) {
-                        MainActivity.this.voiceSegmentActive = true;
-                    }
-
-                    @Override
-                    public void onBeginningOfSpeech() {
-                        MainActivity.this.voiceLastSpeechAt = SystemClock.elapsedRealtime();
-                    }
-
-                    @Override
-                    public void onRmsChanged(float f) {
-                        if (MainActivity.this.recording) {
-                            MainActivity.this.voice("level", String.valueOf(Math.max(1, Math.min(12, (int) ((f + 2.0f) * 1.1f)))));
-                        }
-                    }
-
-                    @Override
-                    public void onBufferReceived(byte[] bArr) {
-                    }
-
-                    @Override
-                    public void onEndOfSpeech() {
-                        if (!MainActivity.this.voiceKeepListening && !MainActivity.this.voiceCancelling) {
-                            MainActivity.this.voice("transcribing", "");
-                        }
-                    }
-
-                    @Override
-                    public void onError(int code) {
-                        MainActivity.this.voiceSegmentActive = false;
-                        if (MainActivity.this.voiceCancelling) {
-                            MainActivity.this.finishLocalVoice(false, null);
-                            return;
-                        }
-                        if (!MainActivity.this.voiceLastPartial.isEmpty()
-                                && (code == SpeechRecognizer.ERROR_SPEECH_TIMEOUT
-                                    || code == SpeechRecognizer.ERROR_NO_MATCH
-                                    || !MainActivity.this.voiceKeepListening)) {
-                            MainActivity.this.appendVoiceAccumulated(MainActivity.this.voiceLastPartial);
-                            MainActivity.this.voiceLastPartial = "";
-                        }
-                        long now = SystemClock.elapsedRealtime();
-                        if (MainActivity.this.voiceKeepListening) {
-                            boolean recoverable = code == SpeechRecognizer.ERROR_SPEECH_TIMEOUT
-                                    || code == SpeechRecognizer.ERROR_NO_MATCH
-                                    || code == SpeechRecognizer.ERROR_RECOGNIZER_BUSY;
-                            if (recoverable) {
-                                boolean timedOut = (now - MainActivity.this.voiceStartedAt >= VOICE_MAX_DURATION_MS)
-                                        || (now - MainActivity.this.voiceLastSpeechAt >= VOICE_SILENCE_AUTO_STOP_MS);
-                                if (timedOut) {
-                                    MainActivity.this.finishLocalVoice(true, DeckStrings.t(MainActivity.this, "no_speech_detected"));
-                                    return;
-                                }
-                                if (code == SpeechRecognizer.ERROR_RECOGNIZER_BUSY) {
-                                    MainActivity.this.destroySpeechRecognizerQuietly();
-                                }
-                                if (MainActivity.this.voiceAccumulated.length() > 0) {
-                                    MainActivity.this.voice("partial", MainActivity.this.voiceAccumulated.toString());
-                                }
-                                MainActivity.this.scheduleNextSpeechSegment(code == SpeechRecognizer.ERROR_RECOGNIZER_BUSY ? 350L : 160L);
-                                return;
-                            }
-                            if (MainActivity.this.voiceAccumulated.length() > 0) {
-                                MainActivity.this.finishLocalVoice(true, null);
-                            } else {
-                                MainActivity.this.finishLocalVoice(true, DeckStrings.t(MainActivity.this, "speech_err_code", code));
-                            }
-                            return;
-                        }
-                        String msg = (code == SpeechRecognizer.ERROR_NO_MATCH || code == SpeechRecognizer.ERROR_SPEECH_TIMEOUT)
-                                ? DeckStrings.t(MainActivity.this, "no_speech_detected")
-                                : DeckStrings.t(MainActivity.this, "speech_err_code", code);
-                        MainActivity.this.finishLocalVoice(true, msg);
-                    }
-
-                    @Override
-                    public void onResults(Bundle bundle) {
-                        MainActivity.this.voiceSegmentActive = false;
-                        ArrayList<String> list = bundle != null ? bundle.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION) : null;
-                        String seg = (list == null || list.isEmpty()) ? "" : list.get(0);
-                        if (seg != null && !seg.trim().isEmpty()) {
-                            MainActivity.this.appendVoiceAccumulated(seg);
-                            MainActivity.this.voiceLastSpeechAt = SystemClock.elapsedRealtime();
-                        } else if (!MainActivity.this.voiceLastPartial.isEmpty()) {
-                            MainActivity.this.appendVoiceAccumulated(MainActivity.this.voiceLastPartial);
-                        }
-                        MainActivity.this.voiceLastPartial = "";
-                        if (MainActivity.this.voiceCancelling) {
-                            MainActivity.this.finishLocalVoice(false, null);
-                            return;
-                        }
-                        long now = SystemClock.elapsedRealtime();
-                        if (MainActivity.this.voiceKeepListening && (now - MainActivity.this.voiceStartedAt < VOICE_MAX_DURATION_MS)) {
-                            if (MainActivity.this.voiceAccumulated.length() > 0) {
-                                MainActivity.this.voice("partial", MainActivity.this.voiceAccumulated.toString());
-                            }
-                            MainActivity.this.scheduleNextSpeechSegment(120L);
-                            return;
-                        }
-                        MainActivity.this.finishLocalVoice(true, null);
-                    }
-
-                    @Override
-                    public void onPartialResults(Bundle bundle) {
-                        if (MainActivity.this.voiceCancelling) {
-                            return;
-                        }
-                        ArrayList<String> list = bundle != null ? bundle.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION) : null;
-                        if (list == null || list.isEmpty() || list.get(0) == null || list.get(0).trim().isEmpty()) {
-                            return;
-                        }
-                        MainActivity.this.voiceLastSpeechAt = SystemClock.elapsedRealtime();
-                        MainActivity.this.voiceLastPartial = list.get(0);
-                        MainActivity.this.voice("partial", joinVoiceText(MainActivity.this.voiceAccumulated.toString(), MainActivity.this.voiceLastPartial));
-                    }
-
-                    @Override
-                    public void onEvent(int i, Bundle bundle) {
-                    }
-                });
-            }
-            this.voiceSegmentActive = true;
-            this.speechRecognizer.startListening(buildSpeechIntent());
-        } catch (Exception e) {
-            this.voiceSegmentActive = false;
-            if (this.voiceAccumulated.length() > 0) {
-                finishLocalVoice(true, null);
-            } else {
-                finishLocalVoice(true, DeckStrings.t(this, "speech_start_err"));
-            }
-        }
-    }
-
     private void recordCloud() {
         if (this.recording || this.transcribing) {
             return;
         }
         this.voiceCancelling = false;
-        this.voiceKeepListening = false;
         try {
             this.recorder = new AudioRecord(6, 16000, 16, 2, Math.max(4096, AudioRecord.getMinBufferSize(16000, 16, 2)));
             if (this.recorder.getState() != 1) {
@@ -1365,6 +1051,7 @@ public final class MainActivity extends Activity {
                 }
             }
         } catch (Exception e) {
+            this.voiceCancelling = true;
             voice("error", DeckStrings.t(this, "rec_interrupted"));
         } finally {
             this.recording = false;
@@ -1374,6 +1061,9 @@ public final class MainActivity extends Activity {
             } catch (Exception ignored) {
             }
             this.recorder = null;
+        }
+        if (!this.voiceCancelling && SystemClock.elapsedRealtime() - start >= 180000) {
+            runOnUiThread(() -> android.widget.Toast.makeText(this, DeckStrings.t(this, "rec_limit"), android.widget.Toast.LENGTH_LONG).show());
         }
         if (this.voiceCancelling) {
             this.voiceCancelling = false;
@@ -1426,23 +1116,6 @@ public final class MainActivity extends Activity {
             if (conn != null) conn.disconnect();
             this.transcribing = false;
         }
-    }
-
-    public void launchMicBridge(final String str) {
-        this.io.execute(new Runnable() {
-            @Override
-            public final void run() {
-                MainActivity.this.m30x3848271f(str);
-            }
-        });
-    }
-
-    /* synthetic */ void m30x3848271f(String str) {
-        boolean z = this.micBridge != null && this.micBridge.ensureStarted();
-        if (str == null) {
-            str = "";
-        }
-        js("window.deckVoiceBridgeReady&&window.deckVoiceBridgeReady(" + JSONObject.quote(str) + "," + z + ")");
     }
 
     public void wakeEngineAndReconnect() {
@@ -1498,18 +1171,14 @@ public final class MainActivity extends Activity {
                 voice("error", DeckStrings.t(this, "mic_denied"));
                 return;
             } else {
-                beginVoice();
+                recordCloud();
                 return;
             }
         }
         if (i == 42 && iArr.length > 0) {
-            String str = this.pendingBridgeKey;
-            this.pendingBridgeKey = null;
-            if (iArr[0] != 0) {
-                toast(DeckStrings.t(this, "mic_dict_denied"));
-            } else {
-                launchMicBridge(str);
-            }
+            boolean granted = iArr[0] == 0;
+            if (!granted) toast(DeckStrings.t(this, "mic_dict_denied"));
+            js("window.deckMicPermission&&window.deckMicPermission(" + granted + ")");
             return;
         }
         if (i == 43 && iArr.length > 0) {
@@ -1567,6 +1236,15 @@ public final class MainActivity extends Activity {
             }
             this.browserChooser.onReceiveValue(uriArr);
             this.browserChooser = null;
+        }
+        if (i == 33 && this.geckoActivityResult != null) {
+            GeckoResult<Intent> pending = this.geckoActivityResult;
+            this.geckoActivityResult = null;
+            if (i2 == -1) {
+                pending.complete(intent != null ? intent : new Intent());
+            } else {
+                pending.completeExceptionally(new RuntimeException("Activity cancelled (" + i2 + ")"));
+            }
         }
         if (i == 31 && i2 == -1 && this.captureFile != null) {
             final File file = this.captureFile;
@@ -1650,20 +1328,18 @@ public final class MainActivity extends Activity {
     }
 
     @Override
+    public void onConfigurationChanged(Configuration newConfig) {
+        super.onConfigurationChanged(newConfig);
+        if (this.nativeBrowser != null) {
+            this.nativeBrowser.onHostConfigurationChanged(newConfig);
+        }
+    }
+
+    @Override
     protected void onStop() {
         foreground = false;
-        this.voiceKeepListening = false;
-        this.voiceSegmentActive = false;
         this.recording = false;
-        clearVoiceTimers();
-        this.voiceAccumulated.setLength(0);
-        this.voiceLastPartial = "";
-        if (this.speechRecognizer != null) {
-            try {
-                this.speechRecognizer.cancel();
-            } catch (Exception e) {
-            }
-        }
+        js("window.deckAppHidden&&window.deckAppHidden()");
         if (this.nativeBrowser != null) {
             this.nativeBrowser.onHostStop();
         }
@@ -1682,21 +1358,17 @@ public final class MainActivity extends Activity {
             this.browserChooser.onReceiveValue(null);
             this.browserChooser = null;
         }
+        if (this.geckoActivityResult != null) {
+            this.geckoActivityResult.completeExceptionally(new IllegalStateException("Activity destroyed"));
+            this.geckoActivityResult = null;
+        }
         if (this.nativeBrowser != null) {
             this.nativeBrowser.destroy();
             this.nativeBrowser = null;
         }
-        if (this.micBridge != null) {
-            this.micBridge.stop();
-            this.micBridge = null;
-        }
-        if (this.speechRecognizer != null) {
-            try {
-                this.speechRecognizer.destroy();
-            } catch (Exception e) {
-            }
-            this.speechRecognizer = null;
-        }
+        MicHub hub = MicHub.get(this);
+        hub.setUi(null);
+        hub.disarm(null);
         if (this.chooser != null) {
             this.chooser.onReceiveValue(null);
         }

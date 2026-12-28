@@ -69,10 +69,6 @@
     return app().t ? app().t(key, vars) : key;
   }
 
-  function esc(v) {
-    return app().esc ? app().esc(v) : String(v ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
-  }
-
   function unitScale() {
     if (!imgW || !imgH) return 1;
     return Math.max(0.5, Math.min(2.5, Math.min(imgW, imgH) / 360));
@@ -635,8 +631,8 @@
     }).catch(() => null);
     if (!loadedImg) return false;
 
-    let natW = loadedImg.naturalWidth || 800;
-    let natH = loadedImg.naturalHeight || 600;
+    const natW = loadedImg.naturalWidth || 800;
+    const natH = loadedImg.naturalHeight || 600;
     if (natW * natH > MAX_PIXEL_BUDGET) {
       app().toast?.(t('annot_40mp_warn'));
     }
@@ -749,7 +745,7 @@
       app().setView?.('chat');
       chat().composer?.focus?.();
     } catch (e) {
-      if (global.Android?.haptic) try { global.Android.haptic(); } catch {}
+      global.DeckMotion?.haptic('click');
       app().error?.(e);
     } finally {
       doneBtn.disabled = false;

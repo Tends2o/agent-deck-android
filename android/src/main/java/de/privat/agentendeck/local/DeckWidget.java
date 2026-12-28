@@ -232,7 +232,7 @@ public final class DeckWidget extends AppWidgetProvider {
         if (jSONObjectOptJSONObject2 == null) {
             z = z2;
         } else {
-            String[] strArr = {"antigravity", "claude", "codex", "grok", "opencode", "hermes"};
+            String[] strArr = {"antigravity", "claude", "codex", "grok", "opencode", "hermes", "local"};
             for (int i = 0; i < strArr.length; i++) {
                 String str2 = strArr[i];
                 if (jSONObjectOptJSONObject2.optInt(str2) > 0) {
@@ -300,6 +300,8 @@ public final class DeckWidget extends AppWidgetProvider {
                 return "gk";
             case "opencode":
                 return "oc";
+            case "local":
+                return "lo";
             case "hermes":
                 return "hm";
             case "shell":
@@ -422,6 +424,7 @@ public final class DeckWidget extends AppWidgetProvider {
             case "antigravity": return R.drawable.agent_antigravity;
             case "opencode":    return R.drawable.agent_opencode;
             case "hermes":      return R.drawable.agent_hermes;
+            case "local":       return R.drawable.agent_local;
             case "shell":       return R.drawable.agent_shell;
             default:            return 0;
         }

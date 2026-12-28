@@ -4,21 +4,31 @@ import android.app.Notification;
 import android.app.NotificationChannel;
 import android.app.NotificationManager;
 import android.app.PendingIntent;
+import android.app.RemoteInput;
 import android.app.Service;
 import android.content.Intent;
 import android.content.SharedPreferences;
 import android.graphics.drawable.Icon;
 import android.net.wifi.WifiManager;
+import android.os.Build;
+import android.os.Bundle;
+import android.os.Handler;
 import android.os.IBinder;
+import android.os.Looper;
 import android.os.PowerManager;
 import java.io.ByteArrayOutputStream;
 import java.io.File;
 import java.io.FileOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
+import java.io.OutputStream;
 import java.net.HttpURLConnection;
 import java.net.URL;
 import java.nio.charset.StandardCharsets;
+import java.util.Iterator;
+import java.util.Map;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.TimeUnit;
 import org.json.JSONArray;
 import org.json.JSONObject;
 
@@ -35,6 +45,8 @@ public class EngineService extends Service {
     private volatile JSONObject lastOverview;
     private volatile String lastNoteSig = "";
     private volatile int lastEventSeq = -1;
+    /** Offene Rückfragen, die gerade als Benachrichtigung zu sehen sind: Kennung der Frage -> Nummer der Nachricht. */
+    private final Map<String, Integer> askNotes = new ConcurrentHashMap<>();
 
     @Override
     public IBinder onBind(Intent intent) {
@@ -46,6 +58,7 @@ public class EngineService extends Service {
         super.onCreate();
         updateNotificationChannels();
         startForeground(NOTE_ID, note());
+        MicHub.get(this).start();
     }
 
     private void updateNotificationChannels() {
@@ -88,6 +101,8 @@ public class EngineService extends Service {
             this.lastNoteSig = "";
             refreshNote();
             return START_STICKY;
+        } else if ((packageName + ".ask_answer").equals(action)) {
+            answerFromNote(intent);
         }
         ensureServer();
         ensureWatcher();
@@ -132,7 +147,12 @@ public class EngineService extends Service {
                 }
                 Engine.ensureDirs(this);
                 Engine.deployDeck(this);
-                Engine.deployRobust(this);
+                Runnable heal = Engine.deployRobust(this);
+                if (heal != null) {
+                    // Nur wenn der Server ohne die Reparatur nicht laufen kann, muss er auf sie warten.
+                    if (Engine.canStartBeforeHeal(this)) new Thread(heal, "deck-heal").start();
+                    else heal.run();
+                }
                 File fileLogFile = Engine.logFile(this);
                 fileLogFile.getParentFile().mkdirs();
                 if (fileLogFile.length() > 4194304) {
@@ -163,14 +183,21 @@ public class EngineService extends Service {
         }
     }
 
+    /**
+     * Hält eine Anfrage offen, bis sich etwas ändert. Fragen und fertige Agenten melden sich dadurch sofort,
+     * und solange nichts passiert, wacht auch niemand auf.
+     */
     private void watchLoop() {
-        try {
-            Thread.sleep(2500L);
-        } catch (InterruptedException e) {
-            return;
-        }
+        long pause = 2500L;
+        String sig = "";
+        int failures = 0;
         while (!this.stopping) {
-            long sleepMs = 12000L;
+            try {
+                Thread.sleep(pause);
+            } catch (InterruptedException e) {
+                return;
+            }
+            pause = 15000L;
             try {
                 SharedPreferences prefs = MainActivity.migratedPrefs(this);
                 boolean lockscreenOn = prefs.getBoolean("lockscreen_status", true);
@@ -181,76 +208,61 @@ public class EngineService extends Service {
                         this.lastNoteSig = "";
                         refreshNote();
                     }
-                    Thread.sleep(15000L);
                     continue;
                 }
                 String base = prefs.getString("url", BuildConfig.SERVER_URL);
-                String token = Engine.token(this);
-                String endpoint = base + "/api/overview" + (this.lastEventSeq >= 0 ? "?since=" + this.lastEventSeq : "");
-                JSONObject ov = fetchJson(endpoint, token);
-                if (ov != null) {
-                    this.lastOverview = ov;
-                    JSONObject counts = ov.optJSONObject("counts");
-                    int running = counts != null ? counts.optInt("running", 0) : 0;
-                    int working = counts != null ? counts.optInt("working", 0) : 0;
-                    int input = counts != null ? counts.optInt("input", 0) : 0;
-                    if (working > 0 || input > 0) {
-                        sleepMs = 5000L;
-                    } else if (running > 0) {
-                        sleepMs = 10000L;
-                    } else {
-                        sleepMs = 18000L;
-                    }
+                String endpoint = base + "/api/overview?wait=50&sig=" + sig + (this.lastEventSeq >= 0 ? "&since=" + this.lastEventSeq : "");
+                JSONObject ov = fetchJson(endpoint, Engine.token(this), 65000);
+                if (ov == null) {
+                    pause = Math.min(15000L, 2000L << Math.min(3, failures++));
+                    continue;
+                }
+                failures = 0;
+                sig = ov.optString("sig", "");
+                this.lastOverview = ov;
+                JSONObject counts = ov.optJSONObject("counts");
+                boolean busy = counts != null && counts.optInt("working", 0) > 0;
+                // Ein arbeitender Agent ändert seine Statuszeile ständig; öfter muss die Anzeige nicht mit.
+                // Kennt der Server die offene Anfrage noch nicht (keine sig), wird wie früher gefragt.
+                pause = sig.isEmpty() ? (busy ? 5000L : 12000L) : (busy ? 2500L : 700L);
 
-                    String sig = buildNoteSig(ov, lockscreenOn);
-                    if (!sig.equals(this.lastNoteSig)) {
-                        this.lastNoteSig = sig;
-                        refreshNote();
-                        DeckWidget.request(this);
-                    }
+                String note = buildNoteSig(ov, lockscreenOn);
+                if (!note.equals(this.lastNoteSig)) {
+                    this.lastNoteSig = note;
+                    refreshNote();
+                    DeckWidget.request(this);
+                }
 
-                    int serverSeq = ov.optInt("eventSeq", 0);
-                    if (this.lastEventSeq < 0 || serverSeq < this.lastEventSeq) {
-                        this.lastEventSeq = serverSeq;
-                    } else {
-                        JSONArray events = ov.optJSONArray("events");
-                        if (events != null) {
-                            for (int idx = 0; idx < events.length(); idx++) {
-                                JSONObject evt = events.optJSONObject(idx);
-                                if (evt == null) continue;
-                                int seq = evt.optInt("seq", 0);
-                                if (seq > this.lastEventSeq) {
-                                    this.lastEventSeq = seq;
-                                    boolean isTest = evt.optBoolean("test", false);
-                                    if (popupsOn && (!MainActivity.isForeground() || isTest)) {
-                                        postAlertNotification(evt);
-                                    }
-                                }
-                            }
-                        }
-                        if (serverSeq > this.lastEventSeq) {
-                            this.lastEventSeq = serverSeq;
-                        }
+                dropAnsweredNotes(ov.optJSONArray("openAsks"));
+
+                int serverSeq = ov.optInt("eventSeq", 0);
+                if (this.lastEventSeq < 0 || serverSeq < this.lastEventSeq) {
+                    this.lastEventSeq = serverSeq;
+                    continue;
+                }
+                JSONArray events = ov.optJSONArray("events");
+                for (int idx = 0; events != null && idx < events.length(); idx++) {
+                    JSONObject evt = events.optJSONObject(idx);
+                    if (evt == null) continue;
+                    int seq = evt.optInt("seq", 0);
+                    if (seq <= this.lastEventSeq) continue;
+                    this.lastEventSeq = seq;
+                    if (popupsOn && (!MainActivity.isForeground() || evt.optBoolean("test", false))) {
+                        postAlertNotification(evt);
                     }
                 }
-            } catch (InterruptedException e) {
-                return;
-            } catch (Exception ignored) {
-                sleepMs = 15000L;
-            }
-            try {
-                Thread.sleep(sleepMs);
-            } catch (InterruptedException e) {
-                return;
+                this.lastEventSeq = Math.max(this.lastEventSeq, serverSeq);
+            } catch (Exception e) {
+                pause = Math.min(15000L, 2000L << Math.min(3, failures++));
             }
         }
     }
 
-    private static JSONObject fetchJson(String target, String token) throws Exception {
+    private static JSONObject fetchJson(String target, String token, int readTimeoutMs) throws Exception {
         HttpURLConnection conn = (HttpURLConnection) new URL(target).openConnection();
         try {
             conn.setConnectTimeout(3500);
-            conn.setReadTimeout(6000);
+            conn.setReadTimeout(readTimeoutMs);
             conn.setInstanceFollowRedirects(false);
             conn.setRequestProperty("Authorization", "Bearer " + token);
             int code = conn.getResponseCode();
@@ -351,7 +363,115 @@ public class EngineService extends Service {
         }
 
         int noteId = sessionId.isEmpty() ? 1999 : (1000 + (Math.abs(sessionId.hashCode()) % 500));
+        JSONObject ask = evt.optJSONObject("ask");
+        // Eine neue Nachricht derselben Sitzung ersetzt die alte; deren Frage gehört dann nicht mehr dazu.
+        this.askNotes.values().remove(noteId);
+        if (ask != null && !ask.optString("sig").isEmpty()) {
+            this.askNotes.put(ask.optString("sig"), noteId);
+            JSONArray actions = ask.optJSONArray("actions");
+            for (int i = 0; actions != null && i < Math.min(3, actions.length()); i++) {
+                JSONObject one = actions.optJSONObject(i);
+                if (one == null || one.optString("id").isEmpty()) continue;
+                addNoteAction(builder, one.optString("label"), noteId, sessionId, ask.optString("sig"), one.optString("id"));
+            }
+        } else if ("done".equals(kind) && !sessionId.isEmpty() && !"shell".equals(agent)) {
+            addNoteAction(builder, DeckStrings.t(this, "ask_reply"), noteId, sessionId, "", "reply");
+        }
         nm.notify(noteId, builder.build());
+    }
+
+    /**
+     * Knopf in der Benachrichtigung. Auf einem gesperrten Gerät verlangt Android vorher das Entsperren;
+     * ältere Versionen können das nicht, dort gibt es deshalb keinen Knopf.
+     */
+    private void addNoteAction(Notification.Builder builder, String label, int noteId, String sessionId, String sig, String id) {
+        if (Build.VERSION.SDK_INT < 31 || label.isEmpty()) return;
+        Intent intent = new Intent(getPackageName() + ".ask_answer").setClass(this, EngineService.class)
+                .putExtra("session", sessionId).putExtra("sig", sig).putExtra("id", id).putExtra("note", noteId);
+        boolean reply = "reply".equals(id);
+        PendingIntent pi = PendingIntent.getService(this, (sessionId + sig + id).hashCode(), intent,
+                PendingIntent.FLAG_UPDATE_CURRENT | (reply ? PendingIntent.FLAG_MUTABLE : PendingIntent.FLAG_IMMUTABLE));
+        Notification.Action.Builder action = new Notification.Action.Builder((Icon) null, label, pi).setAuthenticationRequired(true);
+        if (reply) action.addRemoteInput(new RemoteInput.Builder("text").setLabel(label).build());
+        builder.addAction(action.build());
+    }
+
+    private void answerFromNote(Intent intent) {
+        String sessionId = String.valueOf(intent.getStringExtra("session"));
+        String sig = intent.getStringExtra("sig");
+        String id = String.valueOf(intent.getStringExtra("id"));
+        int noteId = intent.getIntExtra("note", 0);
+        if (!sessionId.matches("[A-Za-z0-9-]{8,64}") || noteId == 0) return;
+        Bundle typed = RemoteInput.getResultsFromIntent(intent);
+        CharSequence text = typed == null ? null : typed.getCharSequence("text");
+        boolean reply = "reply".equals(id);
+        if (reply && (text == null || text.toString().trim().isEmpty())) return;
+        new Thread(() -> {
+            int code = 0;
+            try {
+                JSONObject body = new JSONObject();
+                if (reply) body.put("text", text.toString().trim()).put("clientMsgId", java.util.UUID.randomUUID().toString());
+                else body.put("sig", sig).put("action", id);
+                String base = MainActivity.migratedPrefs(this).getString("url", BuildConfig.SERVER_URL);
+                code = postJson(base + "/api/sessions/" + sessionId + (reply ? "/prompt" : "/answer"), Engine.token(this), body);
+            } catch (Exception e) {
+                appendLog("Antwort aus der Benachrichtigung: " + e);
+            }
+            NotificationManager nm = getSystemService(NotificationManager.class);
+            if (code >= 200 && code < 300) {
+                if (sig != null) this.askNotes.remove(sig);
+                nm.cancel(noteId);
+            } else {
+                // Nie so tun, als wäre die Antwort angekommen.
+                noteResult(noteId, sessionId, code == 409 && !reply ? "ask_answered" : "ask_open");
+            }
+        }, "deck-answer").start();
+    }
+
+    private void noteResult(int noteId, String sessionId, String textKey) {
+        Intent open = new Intent(this, MainActivity.class).putExtra(DeckWidget.EXTRA_SESSION, sessionId)
+                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_SINGLE_TOP | Intent.FLAG_ACTIVITY_CLEAR_TOP);
+        getSystemService(NotificationManager.class).notify(noteId, new Notification.Builder(this, ALERT_CHANNEL)
+                .setSmallIcon(android.R.drawable.ic_menu_manage)
+                .setContentTitle(DeckStrings.t(this, textKey))
+                .setAutoCancel(true)
+                .setOnlyAlertOnce(true)
+                .setContentIntent(PendingIntent.getActivity(this, 900 + noteId, open,
+                        PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE))
+                .build());
+    }
+
+    /** Im Terminal oder in der App schon beantwortet: Die Nachricht hat sich erledigt. */
+    private void dropAnsweredNotes(JSONArray open) {
+        if (open == null || this.askNotes.isEmpty()) return;
+        java.util.HashSet<String> still = new java.util.HashSet<>();
+        for (int i = 0; i < open.length(); i++) still.add(open.optString(i));
+        NotificationManager nm = getSystemService(NotificationManager.class);
+        for (Iterator<Map.Entry<String, Integer>> it = this.askNotes.entrySet().iterator(); it.hasNext(); ) {
+            Map.Entry<String, Integer> e = it.next();
+            if (still.contains(e.getKey())) continue;
+            it.remove();
+            nm.cancel(e.getValue());
+        }
+    }
+
+    private static int postJson(String target, String token, JSONObject body) throws IOException {
+        HttpURLConnection conn = (HttpURLConnection) new URL(target).openConnection();
+        try {
+            conn.setRequestMethod("POST");
+            conn.setConnectTimeout(3500);
+            conn.setReadTimeout(20000);
+            conn.setInstanceFollowRedirects(false);
+            conn.setDoOutput(true);
+            conn.setRequestProperty("Authorization", "Bearer " + token);
+            conn.setRequestProperty("Content-Type", "application/json");
+            try (OutputStream out = conn.getOutputStream()) {
+                out.write(body.toString().getBytes(StandardCharsets.UTF_8));
+            }
+            return conn.getResponseCode();
+        } finally {
+            conn.disconnect();
+        }
     }
 
     private static int agentIcon(String agent) {
@@ -362,6 +482,7 @@ public class EngineService extends Service {
             case "antigravity": return R.drawable.agent_antigravity;
             case "opencode":    return R.drawable.agent_opencode;
             case "hermes":      return R.drawable.agent_hermes;
+            case "local":       return R.drawable.agent_local;
             case "shell":       return R.drawable.agent_shell;
             default:            return 0;
         }
@@ -390,22 +511,27 @@ public class EngineService extends Service {
         if (this.watcher != null) {
             this.watcher.interrupt();
         }
-        Process process = this.server;
-        if (process != null) {
-            process.destroy();
-        }
-        String[] strArr = {"deck", "agentendeck", "default"};
-        for (int i = 0; i < 3; i++) {
-            try {
-                ProcessBuilder processBuilder = new ProcessBuilder(Engine.prefix(this) + "/bin/tmux", "-L", strArr[i], "kill-server");
-                Engine.applyEnv(processBuilder, this);
-                processBuilder.start().waitFor();
-            } catch (Exception e) {
+        new Thread(() -> {
+            Process process = this.server;
+            if (process != null) {
+                process.destroy();
             }
-        }
-        releaseLocks();
-        stopForeground(true);
-        stopSelf();
+            // Nur die eigenen tmux-Server. „default“ gehört dem Nutzer und bleibt laufen.
+            for (String socket : new String[]{"agentendeck", "agentendeck-voice", "deck"}) {
+                try {
+                    ProcessBuilder processBuilder = new ProcessBuilder(Engine.prefix(this) + "/bin/tmux", "-L", socket, "kill-server");
+                    Engine.applyEnv(processBuilder, this);
+                    Process tmux = processBuilder.start();
+                    if (!tmux.waitFor(2, TimeUnit.SECONDS)) tmux.destroyForcibly();
+                } catch (Exception ignored) {
+                }
+            }
+            new Handler(Looper.getMainLooper()).post(() -> {
+                releaseLocks();
+                stopForeground(true);
+                stopSelf();
+            });
+        }, "deck-shutdown").start();
     }
 
     @Override

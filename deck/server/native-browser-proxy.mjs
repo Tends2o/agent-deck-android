@@ -34,7 +34,7 @@ function offlineStatus(prev = null) {
   return {
     ...(prev && typeof prev === 'object' ? prev : {}),
     running: false,
-    backend: 'native-webview',
+    backend: 'geckoview',
     nativeConnected: false,
     blocked: false,
     agentBusy: false,

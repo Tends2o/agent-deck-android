@@ -1,0 +1,96 @@
+{
+  "schema": 1,
+  "id": "sherpa",
+  "name": "sherpa-onnx",
+  "home": "https://github.com/k2-fsa/sherpa-onnx",
+  "license": "Apache-2.0",
+  "formats": ["sherpa"],
+  "source": {"repo": "k2-fsa/sherpa-onnx", "tag": "^v\\d+\\.\\d+\\.\\d+$", "asset": "^sherpa-onnx-v.+-android-aarch64-termux-shared\\.tar\\.bz2$"},
+  "keep": ["^LICENSE", "^bin/sherpa-onnx-(offline-websocket-server|offline-tts|version)$", "^lib/.+\\.so$"],
+  "env": {"LD_LIBRARY_PATH": "{root}/lib:{prefix}/lib"},
+  "check": {"cmd": ["{root}/bin/sherpa-onnx-version"], "expect": "\\d+\\.\\d+"},
+  "kinds": [
+    {
+      "id": "supertonic", "task": "speak", "mode": "command", "name": "supertonic",
+      "files": {"dp": "duration_predictor.*\\.onnx$", "te": "text_encoder.*\\.onnx$", "ve": "vector_estimator.*\\.onnx$", "vo": "vocoder.*\\.onnx$", "json": "tts\\.json$", "idx": "unicode_indexer\\.bin$", "voices": "voice\\.bin$"},
+      "langs": ["en", "de", "es", "fr", "it", "pt", "tr", "ja", "ru", "ko", "ar", "nl", "pl", "uk", "sv", "cs", "da", "el", "hi", "id", "vi", "bg", "hr", "et", "fi", "hu", "lt", "lv", "ro", "sk", "sl"],
+      "cmd": ["{root}/bin/sherpa-onnx-offline-tts", "--supertonic-duration-predictor={dp}", "--supertonic-text-encoder={te}", "--supertonic-vector-estimator={ve}", "--supertonic-vocoder={vo}", "--supertonic-tts-json={json}", "--supertonic-unicode-indexer={idx}", "--supertonic-voice-style={voices}", "--lang={lang}", "--sid={voice}", "--speed={speed}", "--num-steps={steps}", "--num-threads=2", "--output-filename={out}", "{text}"],
+      "output": "file",
+      "try": {"text": "One, two, three."}
+    },
+    {
+      "id": "kokoro", "task": "speak", "mode": "command", "name": "kokoro",
+      "files": {"model": "model.*\\.onnx$", "voices": "voices\\.bin$", "tokens": "tokens\\.txt$", "lex": "*lexicon-(us-en|en-us|zh)\\.txt$"},
+      "langs": ["en", "zh"],
+      "cmd": ["{root}/bin/sherpa-onnx-offline-tts", "--kokoro-model={model}", "--kokoro-voices={voices}", "--kokoro-tokens={tokens}", "--kokoro-lexicon={lex}", "--sid={voice}", "--speed={speed}", "--num-threads=2", "--output-filename={out}", "{text}"],
+      "output": "file",
+      "try": {"text": "One, two, three."}
+    },
+    {
+      "id": "kitten", "task": "speak", "mode": "command", "name": "kitten",
+      "files": {"model": "model.*\\.onnx$", "voices": "voices\\.bin$", "tokens": "tokens\\.txt$", "lex": "*lexicon.*\\.txt$"},
+      "extra": ["lexicon-en-us.txt"],
+      "langs": ["en"],
+      "cmd": ["{root}/bin/sherpa-onnx-offline-tts", "--kitten-model={model}", "--kitten-voices={voices}", "--kitten-tokens={tokens}", "--kitten-lexicon={lex}", "--sid={voice}", "--speed={speed}", "--num-threads=2", "--output-filename={out}", "{text}"],
+      "output": "file",
+      "try": {"text": "One, two, three."}
+    },
+    {
+      "id": "vits", "task": "speak", "mode": "command", "name": "vits", "notName": "piper|coqui|mimic|mms",
+      "files": {"model": "\\.onnx$", "tokens": "tokens\\.txt$", "lex": "*lexicon.*\\.txt$"},
+      "cmd": ["{root}/bin/sherpa-onnx-offline-tts", "--vits-model={model}", "--vits-tokens={tokens}", "--vits-lexicon={lex}", "--sid={voice}", "--speed={speed}", "--num-threads=2", "--output-filename={out}", "{text}"],
+      "output": "file",
+      "try": {"text": "One, two, three."}
+    },
+    {
+      "id": "canary", "task": "listen", "mode": "server", "name": "canary",
+      "files": {"enc": "encoder.*\\.onnx$", "dec": "decoder.*\\.onnx$", "tokens": "tokens\\.txt$"},
+      "langs": ["en", "de", "es", "fr"],
+      "cmd": ["{root}/bin/sherpa-onnx-offline-websocket-server", "--port={port}", "--canary-encoder={enc}", "--canary-decoder={dec}", "--tokens={tokens}", "--canary-src-lang={lang}", "--canary-tgt-lang={lang}", "--num-threads={threads}", "--num-work-threads=1", "--log-file=/dev/null"],
+      "health": "tcp",
+      "wire": "sherpa-ws"
+    },
+    {
+      "id": "whisper", "task": "listen", "mode": "server", "name": "whisper",
+      "files": {"enc": "encoder.*\\.onnx$", "dec": "decoder.*\\.onnx$", "tokens": "tokens\\.txt$"},
+      "cmd": ["{root}/bin/sherpa-onnx-offline-websocket-server", "--port={port}", "--whisper-encoder={enc}", "--whisper-decoder={dec}", "--tokens={tokens}", ["--whisper-language={wishlang}"], "--num-threads={threads}", "--num-work-threads=1", "--log-file=/dev/null"],
+      "health": "tcp",
+      "wire": "sherpa-ws"
+    },
+    {
+      "id": "sense-voice", "task": "listen", "mode": "server", "name": "sense-voice",
+      "files": {"model": "model.*\\.onnx$", "tokens": "tokens\\.txt$"},
+      "cmd": ["{root}/bin/sherpa-onnx-offline-websocket-server", "--port={port}", "--sense-voice-model={model}", "--tokens={tokens}", "--num-threads={threads}", "--num-work-threads=1", "--log-file=/dev/null"],
+      "health": "tcp",
+      "wire": "sherpa-ws"
+    },
+    {
+      "id": "transducer", "task": "listen", "mode": "server", "name": "nemo|parakeet|conformer", "notName": "streaming",
+      "files": {"enc": "encoder.*\\.onnx$", "dec": "decoder.*\\.onnx$", "join": "joiner.*\\.onnx$", "tokens": "tokens\\.txt$"},
+      "cmd": ["{root}/bin/sherpa-onnx-offline-websocket-server", "--port={port}", "--encoder={enc}", "--decoder={dec}", "--joiner={join}", "--tokens={tokens}", "--model-type=nemo_transducer", "--num-threads={threads}", "--num-work-threads=1", "--log-file=/dev/null"],
+      "health": "tcp",
+      "wire": "sherpa-ws"
+    },
+    {
+      "id": "zipformer", "task": "listen", "mode": "server", "name": "zipformer|zapformer", "notName": "streaming",
+      "files": {"enc": "encoder.*\\.onnx$", "dec": "decoder.*\\.onnx$", "join": "joiner.*\\.onnx$", "tokens": "tokens\\.txt$"},
+      "cmd": ["{root}/bin/sherpa-onnx-offline-websocket-server", "--port={port}", "--encoder={enc}", "--decoder={dec}", "--joiner={join}", "--tokens={tokens}", "--num-threads={threads}", "--num-work-threads=1", "--log-file=/dev/null"],
+      "health": "tcp",
+      "wire": "sherpa-ws"
+    },
+    {
+      "id": "nemo-ctc", "task": "listen", "mode": "server", "name": "nemo.*ctc", "notName": "streaming",
+      "files": {"model": "model.*\\.onnx$", "tokens": "tokens\\.txt$"},
+      "cmd": ["{root}/bin/sherpa-onnx-offline-websocket-server", "--port={port}", "--nemo-ctc-model={model}", "--tokens={tokens}", "--num-threads={threads}", "--num-work-threads=1", "--log-file=/dev/null"],
+      "health": "tcp",
+      "wire": "sherpa-ws"
+    },
+    {
+      "id": "omnilingual", "task": "listen", "mode": "server", "name": "omnilingual",
+      "files": {"model": "model.*\\.onnx$", "tokens": "tokens\\.txt$"},
+      "cmd": ["{root}/bin/sherpa-onnx-offline-websocket-server", "--port={port}", "--omnilingual-asr-model={model}", "--tokens={tokens}", "--num-threads={threads}", "--num-work-threads=1", "--log-file=/dev/null"],
+      "health": "tcp",
+      "wire": "sherpa-ws"
+    }
+  ]
+}

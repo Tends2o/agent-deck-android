@@ -38,9 +38,7 @@
   }
 
   function haptic() {
-    if (global.Android?.haptic) {
-      try { global.Android.haptic(); } catch {}
-    }
+    global.DeckMotion?.haptic('click');
   }
 
   function isActiveChatView() {
@@ -312,7 +310,9 @@
     const showVoiceCard = liveVoiceActive || liveVoiceConnecting;
     const inter = (rawInter?.kind === 'overlay' && showVoiceCard) ? null : rawInter;
 
-    if (!isActiveChatView() || !cur || (!inter && !showVoiceCard)) {
+    const kit = global.DeckClaude;
+    const offer = !inter && !showVoiceCard && cur && st ? kit?.offer?.(cur, st) : null;
+    if (!isActiveChatView() || !cur || (!inter && !showVoiceCard && !offer)) {
       hostEl.hidden = true;
       if (renderedSig || renderedKey) {
         renderedSig = '';
@@ -336,7 +336,7 @@
     const interKey = inter
       ? `i:${inter.sig}:${inter.kind || ''}:${inter.toolCallId || ''}:${inter.questions?.length || 0}:${inter.plan ? inter.plan.length : 0}:${(inter.options || []).map(o => `${o.checked ? 1 : 0}${o.description ? 'd' : ''}`).join(',')}`
       : '';
-    const nextKey = `${voiceKey}::${interKey}`;
+    const nextKey = `${voiceKey}::${interKey}${offer ? '::o:' + offer.key + (offer.files || '') : ''}${inter?.more ? '+' + inter.more : ''}`;
     if (!force && renderedSessionId === cur.id && renderedKey === nextKey && hostEl.childElementCount > 0) {
       hostEl.hidden = false;
       syncPendingUi();
@@ -353,7 +353,10 @@
     if (showVoiceCard) {
       hostEl.appendChild(buildLiveVoiceCard(voicePhase, voiceLines, liveVoiceConnecting && !liveVoiceActive));
     }
+    if (offer) hostEl.appendChild(kit.offerNode(cur, offer));
     if (!inter) return;
+    const own = kit?.card?.(cur.id, inter);
+    if (own) { hostEl.appendChild(own); return; }
 
     const card = document.createElement('div');
     card.className = `c2-int-card kind-${inter.kind || 'approval'}`;
@@ -619,56 +622,39 @@
     document.getElementById('c2-drawer-close').onclick = () => closeDrawer();
     document.getElementById('c2-drawer-full').onclick = () => {
       closeDrawer();
+      drawerSpring.set(drawerFull());
+      settleDrawer();                       // das Terminal wird gleich in der anderen Ansicht gebraucht
       app().setView?.('terminal');
     };
-    drawerSnapBtn.onclick = () => {
-      haptic();
-      drawerTall = !drawerTall;
-      drawerPanelEl.classList.toggle('is-tall', drawerTall);
-      drawerSnapBtn.textContent = drawerTall ? '⤡' : '⤢';
-      app().attachTermToDrawer?.(drawerStageEl);
-    };
+    drawerSnapBtn.onclick = () => { haptic(); moveDrawer(drawerTall ? 'half' : 'tall'); };
 
-    // Drag gesture on handle for 55% / 92% snap or swipe-down close
-    const handle = document.getElementById('c2-drawer-handle');
-    let dragStartY = 0;
-    let dragDy = 0;
-    let dragging = false;
-    handle.addEventListener('pointerdown', e => {
-      dragging = true;
-      dragStartY = e.clientY;
-      dragDy = 0;
-      drawerPanelEl.style.transition = 'none';
-      try { handle.setPointerCapture(e.pointerId); } catch {}
+    // Drei Rasten: zu, halb, hoch. Während der Bewegung ist die Fläche immer 92 % hoch und wird nur verschoben;
+    // die Tastenzeile bleibt dabei unten stehen. Das Terminal misst sich erst in der Ruhelage neu, also genau einmal.
+    const M = global.DeckMotion, keysEl = document.getElementById('c2-drawer-keys');
+    let base = 0;
+    drawerSpring = M.spring({
+      preset: 'settle',
+      onUpdate: raw => {
+        const x = Math.max(-24, raw), full = drawerFull();
+        drawerPanelEl.style.transform = `translate3d(0,${x.toFixed(1)}px,0)`;
+        keysEl.style.transform = `translate3d(0,${(-Math.min(Math.max(0, x), full * HALF)).toFixed(1)}px,0)`;
+        drawerEl.style.setProperty('--drawer-dim', M.clamp(1 - (x - full * HALF) / (full * (1 - HALF)), 0, 1).toFixed(3));
+      },
+      onRest: () => settleDrawer()
     });
-    handle.addEventListener('pointermove', e => {
-      if (!dragging) return;
-      dragDy = e.clientY - dragStartY;
-      if (dragDy > 0) {
-        drawerPanelEl.style.transform = `translateY(${Math.min(dragDy, 360)}px)`;
-      }
-    });
-    const finishDrag = () => {
-      if (!dragging) return;
-      dragging = false;
-      drawerPanelEl.style.transition = '';
-      drawerPanelEl.style.transform = '';
-      if (dragDy > 110) {
-        closeDrawer();
-      } else if (dragDy < -45 && !drawerTall) {
-        drawerTall = true;
-        drawerPanelEl.classList.add('is-tall');
-        drawerSnapBtn.textContent = '⤡';
-        app().attachTermToDrawer?.(drawerStageEl);
-      } else if (dragDy > 35 && drawerTall) {
-        drawerTall = false;
-        drawerPanelEl.classList.remove('is-tall');
-        drawerSnapBtn.textContent = '⤢';
-        app().attachTermToDrawer?.(drawerStageEl);
-      }
-    };
-    handle.addEventListener('pointerup', finishDrag);
-    handle.addEventListener('pointercancel', finishDrag);
+    for (const grip of [document.getElementById('c2-drawer-handle'), drawerPanelEl.querySelector('.c2-drawer-head')]) {
+      M.pan(grip, {
+        axis: 'y', slop: 4,
+        isMoving: () => drawerSpring.moving,
+        onStart: () => { base = drawerSpring.moving ? drawerSpring.grab() : liftDrawer(); },
+        onMove: ({ dy }) => { const x = base + dy; drawerSpring.set(x < 0 ? -M.rubber(-x, 60) : x); },
+        onEnd: ({ vy, cancelled }) => {
+          const full = drawerFull(), p = M.project(drawerSpring.x, cancelled ? 0 : vy, 200);
+          const stops = [['tall', 0], ['half', full * HALF], ['closed', full]];
+          moveDrawer(stops.reduce((a, b) => (Math.abs(b[1] - p) < Math.abs(a[1] - p) ? b : a))[0], cancelled ? 0 : vy);
+        }
+      });
+    }
 
     const keyBar = document.getElementById('c2-drawer-keys');
     const drawerKeys = [
@@ -697,25 +683,52 @@
     return true;
   }
 
+  const HALF = 37 / 92;                 // so weit liegt die halbe Raste unter der hohen
+  let drawerSpring = null, drawerGoal = '';
+  const drawerFull = () => global.innerHeight * 0.92;
+  /** In die bewegliche Form wechseln; gibt die Stelle zurück, an der die Fläche gerade steht. */
+  function liftDrawer() {
+    const at = drawerTall ? 0 : drawerFull() * HALF;
+    if (!drawerPanelEl.classList.contains('is-moving')) { drawerPanelEl.classList.add('is-moving'); drawerSpring.set(at); }
+    return drawerSpring.x;
+  }
+  function moveDrawer(goal, velocity = 0) {
+    if (goal === 'closed') { closeDrawer(velocity); return; }
+    liftDrawer();
+    if (drawerTall !== (goal === 'tall')) haptic();
+    drawerTall = goal === 'tall';
+    drawerGoal = goal;
+    drawerSnapBtn.textContent = drawerTall ? '⤡' : '⤢';
+    drawerSpring.to(drawerTall ? 0 : drawerFull() * HALF, { velocity });
+  }
+  function settleDrawer() {
+    drawerPanelEl.classList.remove('is-moving');
+    drawerPanelEl.style.transform = '';
+    document.getElementById('c2-drawer-keys').style.transform = '';
+    if (drawerGoal === 'closed') { drawerEl.hidden = true; drawerGoal = ''; app().detachTermFromDrawer?.(); app().sendViewState?.(); return; }
+    drawerPanelEl.classList.toggle('is-tall', drawerTall);
+    if (drawerOpen) app().attachTermToDrawer?.(drawerStageEl);
+  }
+
   function openDrawer() {
     if (!app().getCurrent?.() || !ensureDrawerDom()) return false;
     haptic();
     drawerOpen = true;
-    drawerEl.hidden = false;
+    if (drawerEl.hidden) { drawerEl.hidden = false; drawerPanelEl.classList.add('is-moving'); drawerSpring.set(drawerFull()); }
     drawerPanelEl.classList.toggle('is-tall', drawerTall);
-    drawerSnapBtn.textContent = drawerTall ? '⤡' : '⤢';
+    moveDrawer(drawerTall ? 'tall' : 'half');
     app().attachTermToDrawer?.(drawerStageEl);
     app().sendViewState?.();
     render();
     return true;
   }
 
-  function closeDrawer() {
+  function closeDrawer(velocity = 0) {
     if (!drawerOpen) return false;
     drawerOpen = false;
-    if (drawerEl) drawerEl.hidden = true;
-    app().detachTermFromDrawer?.();
-    app().sendViewState?.();
+    drawerGoal = 'closed';
+    liftDrawer();
+    drawerSpring.to(drawerFull(), { velocity: typeof velocity === 'number' ? velocity : 0 });
     render();
     return true;
   }

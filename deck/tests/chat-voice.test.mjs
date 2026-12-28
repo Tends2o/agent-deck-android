@@ -8,7 +8,7 @@ import { fileURLToPath } from 'node:url';
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const DECK_ROOT = path.resolve(HERE, '..');
 
-function makeClassList(el) {
+function makeClassList() {
   const set = new Set();
   return {
     add: (...names) => { for (const n of names) if (n) set.add(n); },
@@ -106,7 +106,7 @@ function setupComposerHarness() {
   };
 
   const host = reg(createElement('chat-composer', 'div'));
-  let mountedIds = [];
+  const mountedIds = [];
   Object.defineProperty(host, 'innerHTML', {
     get: () => host._innerHTML,
     set: html => {
@@ -126,10 +126,11 @@ function setupComposerHarness() {
   });
 
   const calls = {
-    triggerDictation: [],
+    bound: [],
     triggerLiveVoice: 0,
     toasts: []
   };
+  const voice = { sid: null, phase: 'listening', sendAfter: false };
   let curSession = { id: 'sess-agy', agent: 'antigravity', liveState: 'idle' };
   let liveConnecting = false;
   let liveActive = false;
@@ -161,12 +162,19 @@ function setupComposerHarness() {
     getUiPrefs: () => ({ enterSend: 'hardware' }),
     sessionLiveState: s => s?.liveState || 'idle',
     syncDock: () => {},
-    triggerDictation: opts => calls.triggerDictation.push(opts),
     triggerLiveVoice: () => { calls.triggerLiveVoice += 1; },
     isLiveVoiceConnecting: () => liveConnecting,
     isLiveVoiceActive: () => liveActive
   };
   ctx.DeckChat = { isActiveForCurrent: () => true };
+  ctx.DeckVoice = {
+    bind: (btn, options) => calls.bound.push({ btn, options }),
+    isFor: (target, sid) => target === 'composer' && !!voice.sid && voice.sid === sid,
+    get active() { return !!voice.sid; },
+    get run() { return voice.sid ? { target: 'composer', sessionId: voice.sid, phase: voice.phase, sendAfter: voice.sendAfter } : null; },
+    cancel: () => { calls.cancelled = (calls.cancelled || 0) + 1; },
+    finish: opts => { calls.finished = opts || {}; }
+  };
   vm.runInContext(composerSrc, ctx);
 
   return {
@@ -174,6 +182,8 @@ function setupComposerHarness() {
     elements,
     doc,
     calls,
+    voice,
+    draft: sid => { for (const [k, v] of mem) if (k.includes(sid)) return JSON.parse(v).text; return ''; },
     setSession: s => { curSession = s; ctx.DeckChat.composer.open(s); },
     setLiveFlags: ({ connecting = false, active = false } = {}) => {
       liveConnecting = connecting;
@@ -183,116 +193,125 @@ function setupComposerHarness() {
   };
 }
 
-function setupAppVoiceHarness() {
+function setupAppVoiceHarness({ voice = null } = {}) {
   const appSrc = fs.readFileSync(path.join(DECK_ROOT, 'app/src/main/assets/app.js'), 'utf8');
   const i18nSrc = fs.readFileSync(path.join(DECK_ROOT, 'app/src/main/assets/i18n.js'), 'utf8');
-
   const lines = appSrc.split('\n');
-  const startA = lines.findIndex(l => l.startsWith('// --- 1-Row Industrial Editorial Command Dock'));
-  const endA = lines.findIndex(l => l.startsWith('function applyExtraKeys()'));
-  const startB = lines.findIndex(l => l.startsWith('function triggerTermuxVoiceKey('));
-  const endB = lines.findIndex(l => l.startsWith("$('#btn-attach').onpointerdown"));
-  const startC = lines.findIndex(l => l.startsWith('window.deckVoice ='));
-  const endC = lines.findIndex(l => l.startsWith('window.deckCapture ='));
-  assert.ok(startA >= 0 && endA > startA && startB > endA && endB > startB && startC > endB && endC > startC);
-
-  const voiceSlice = [
-    ...lines.slice(startA, endA),
-    ...lines.slice(startB, endB),
-    ...lines.slice(startC, endC)
-  ].join('\n');
+  const from = lines.findIndex(l => l.startsWith('// --- Befehlsleiste, Tastenfeld, Sprechleiste'));
+  const to = lines.findIndex(l => l.startsWith('function applyExtraKeys()'));
+  assert.ok(from >= 0 && to > from);
 
   const els = new Map();
-  const makeEl = id => {
-    const el = createElement(id);
-    if (id === 'rec-wave') el.querySelectorAll = () => [createElement(), createElement(), createElement(), createElement()];
-    els.set(id, el);
-    return el;
-  };
   for (const id of [
-    'action-bar', 'btn-live', 'dock-live-sep', 'chat-composer', 'dock-main',
-    'dock-recording', 'rec-timer', 'rec-wave', 'rec-label', 'key-deck',
-    'btn-more-keys', 'quick-input-bar', 'btn-esc', 'btn-ctrl-c', 'btn-dict',
-    'btn-stop', 'btn-rec-esc', 'workspace'
-  ]) {
-    makeEl(id);
-  }
+    'action-bar', 'btn-live', 'dock-live-sep', 'chat-composer', 'dock-main', 'voice-strip', 'voice-text', 'voice-words',
+    'voice-done', 'voice-discard', 'key-deck', 'btn-more-keys', 'quick-input-bar', 'btn-dict', 'workspace'
+  ]) els.set(id, createElement(id));
+  const doneLabel = createElement('done-label', 'span');
 
-  const log = {
-    startMicBridge: [],
-    stopMicBridge: 0,
-    startRecording: [],
-    stopRecording: 0,
-    sendKey: [],
-    pasteText: [],
-    toasts: [],
-    composerCalls: [],
-    interactRenders: 0
-  };
-
-  let curSession = { id: 's-agy', agent: 'antigravity', liveState: 'idle' };
-  let curView = 'chat';
-  let chatV2 = true;
-  let recordingInit = false;
+  const log = { keys: [], toasts: [], posts: [], haptics: [], permission: 0, composer: 0, interact: 0 };
+  let session = { id: 's-agy', agent: 'antigravity', liveState: 'idle' };
+  let view = 'chat';
+  let answer = async () => ({ ok: true });
 
   const ctx = {
-    Map, Set, Array, Object, Number, String, Boolean, Math, Date, JSON, RegExp,
+    Map, Set, Array, Object, Number, String, Boolean, Math, Date, JSON, RegExp, Promise, encodeURIComponent,
     setTimeout: (fn, ms) => { ctx._lastTimeout = { fn, ms }; return 1; },
-    clearTimeout: () => {},
+    clearTimeout: () => { ctx._lastTimeout = null; },
     setInterval: () => 2,
     clearInterval: () => {},
-    requestAnimationFrame: fn => fn(),
     navigator: { language: 'de-DE' },
     localStorage: { getItem: () => null, setItem: () => {}, removeItem: () => {} },
     document: { body: createElement('body', 'body') },
-    $: sel => (sel.startsWith('#') ? els.get(sel.slice(1)) || null : null),
-    $$: () => [],
+    $: sel => (sel === '#voice-done span' ? doneLabel : els.get(sel.slice(1)) || null),
     t: (k, v) => ctx.DeckI18n.t(k, v),
     toast: msg => log.toasts.push(msg),
-    sendKey: k => log.sendKey.push(k),
-    pasteText: txt => log.pasteText.push(txt),
+    error: err => log.toasts.push(String(err?.message || err)),
+    post: (url, body) => { log.posts.push({ url, body }); return answer(url, body); },
+    sendKey: k => log.keys.push(k),
     sessionLiveState: s => s?.liveState || 'idle',
-    syncTerminal: () => {},
     uiPrefs: { chatV2: true, extraKeys: false },
-    serverSettings: { stt: { provider: 'android-local', language: 'de', cloudReady: false } },
-    config: { stt: 'android-local' },
-    Android: {
-      haptic: () => {},
-      startMicBridge: k => log.startMicBridge.push(k),
-      stopMicBridge: () => { log.stopMicBridge += 1; },
-      startRecording: (m, l) => log.startRecording.push({ mode: m, lang: l }),
-      stopRecording: () => { log.stopRecording += 1; }
-    },
+    serverSettings: { stt: { provider: 'claude-code', language: 'de', cloudReady: false } },
+    config: {},
+    NATIVE_STT: 'claude-code',
+    DeckMotion: { haptic: kind => log.haptics.push(kind), spring: ({ onUpdate }) => ({ to: v => onUpdate(v) }) },
+    DeckVoice: voice,
+    Android: { micPermission: () => { log.permission += 1; }, startRecording: () => {} },
     DeckChat: {
-      isActiveForCurrent: () => chatV2 && curSession?.agent !== 'shell' && curSession?.agent !== 'hermes',
+      isActiveForCurrent: () => ctx.uiPrefs.chatV2 && session?.agent !== 'shell',
       isUnsupportedForCurrent: () => false,
-      composer: {
-        syncState: () => log.composerCalls.push(['syncState']),
-        insertDictation: (st, val) => log.composerCalls.push(['insertDictation', st, val]),
-        setRecording: active => log.composerCalls.push(['setRecording', active]),
-        cancelDictation: () => log.composerCalls.push(['cancelDictation'])
-      },
-      interact: { render: () => { log.interactRenders += 1; } }
+      composer: { syncState: () => { log.composer += 1; } },
+      interact: { render: () => { log.interact += 1; } }
     }
   };
-  Object.defineProperty(ctx, 'current', { get: () => curSession, set: v => { curSession = v; } });
-  Object.defineProperty(ctx, 'view', { get: () => curView, set: v => { curView = v; } });
-  Object.defineProperty(ctx, 'recording', { get: () => recordingInit, set: v => { recordingInit = v; } });
+  Object.defineProperty(ctx, 'current', { get: () => session });
+  Object.defineProperty(ctx, 'view', { get: () => view });
   ctx.globalThis = ctx;
   ctx.window = ctx;
   vm.createContext(ctx);
   vm.runInContext(i18nSrc, ctx);
   ctx.DeckI18n.setLang('de');
-  vm.runInContext(voiceSlice, ctx);
-
+  vm.runInContext(lines.slice(from, to).join('\n'), ctx);
   return {
-    ctx,
-    els,
-    log,
-    setView: v => { curView = v; },
-    setSession: s => { curSession = s; },
-    setChatV2: v => { chatV2 = v; ctx.uiPrefs.chatV2 = v; },
-    getRecording: () => recordingInit
+    ctx, els, log, doneLabel,
+    hidden: id => els.get(id).hidden,
+    setView: v => { view = v; },
+    setSession: v => { session = v; },
+    setAnswer: fn => { answer = fn; }
+  };
+}
+
+/** voice.js allein, ohne Zeichenfläche: prüft Nachrichten, Zustände und was mit dem Text passiert. */
+function setupVoice({ micArm = () => 'ok', connected = true, cloud = false } = {}) {
+  const src = fs.readFileSync(path.join(DECK_ROOT, 'app/src/main/assets/voice.js'), 'utf8');
+  const log = { sent: [], composer: [], toasts: [], disarmed: [], submitted: [], native: [], inserted: [] };
+  let clock = 1000, online = connected, insertOk = true;
+  const timers = new Map();
+  let seq = 0;
+  const ctx = {
+    Map, Set, Array, Object, Number, String, Boolean, Math, Date, JSON, Float32Array, Promise,
+    performance: { now: () => clock },
+    setTimeout: (fn, ms) => { timers.set(++seq, { fn, at: clock + ms }); return seq; },
+    clearTimeout: id => timers.delete(id),
+    setInterval: (fn, ms) => { timers.set(++seq, { fn, at: clock + ms, every: ms }); return seq; },
+    clearInterval: id => timers.delete(id),
+    document: { body: createElement('body', 'body'), createElement: tag => createElement('', tag) },
+    Android: {
+      micArm, micDisarm: id => log.disarmed.push(id),
+      startRecording: (...a) => log.native.push(['start', ...a]), stopRecording: () => log.native.push(['stop']), cancelRecording: () => log.native.push(['cancel'])
+    },
+    DeckApp: {
+      t: k => k,
+      toast: (text, opts) => log.toasts.push({ text, ...opts }),
+      sendWs: msg => { if (!online) return false; log.sent.push(JSON.parse(JSON.stringify(msg))); return true; },
+      cloudDictation: want => (want ? 'de' : cloud),
+      composerDictation: (kind, sid, text) => log.composer.push([kind, sid, text].filter(v => v !== undefined)),
+      composerSubmit: sid => log.submitted.push(sid),
+      insertIntoSession: async (sid, text) => { log.inserted.push([sid, text]); return insertOk; },
+      syncDock: () => {}, voicePlace: () => null, onDictation: () => {}
+    }
+  };
+  ctx.globalThis = ctx;
+  ctx.window = ctx;
+  vm.createContext(ctx);
+  vm.runInContext(src, ctx);
+  return {
+    V: ctx.DeckVoice, ctx, log,
+    last: type => log.sent.filter(m => m.type === type).at(-1),
+    say: (phase, text = '', extra = {}) => ctx.DeckVoice.onMessage({ type: 'dict', id: ctx.DeckVoice.run?.id, phase, text, ...extra }),
+    online: v => { online = v; if (v) ctx.DeckVoice.onSocketReady(); else ctx.DeckVoice.onSocketClosed(); },
+    insertOk: v => { insertOk = v; },
+    pass(ms) {
+      const end = clock + ms;
+      for (;;) {
+        const due = [...timers].filter(([, x]) => x.at <= end).sort((x, y) => x[1].at - y[1].at)[0];
+        if (!due) break;
+        const [id, x] = due;
+        clock = x.at;
+        if (x.every) x.at += x.every; else timers.delete(id);
+        x.fn();
+      }
+      clock = end;
+    }
   };
 }
 
@@ -307,9 +326,10 @@ test('ChatComposer Live button visibility, compact mode, dictation anchor/cancel
   assert.equal(liveBtn.hidden, false);
   assert.equal(liveBtn._lblEl.textContent, 'Live');
 
-  dictBtn.click();
-  assert.equal(h.calls.triggerDictation.length, 1);
-  assert.equal(h.calls.triggerDictation[0]?.target, 'composer');
+  // Die Sprechtaste gehört voice.js und meint immer genau diesen Chat.
+  assert.equal(h.calls.bound.length, 1);
+  assert.equal(h.calls.bound[0].btn, dictBtn);
+  assert.deepEqual([h.calls.bound[0].options().target, h.calls.bound[0].options().sessionId], ['composer', 's1']);
 
   input.focus();
   assert.equal(h.doc.activeElement, input);
@@ -337,233 +357,296 @@ test('ChatComposer Live button visibility, compact mode, dictation anchor/cancel
   h.setSession({ id: 's2', agent: 'claude', liveState: 'idle' });
   assert.equal(liveBtn.hidden, true);
 
-  // Partial -> text replaces cleanly without duplication and preserves surrounding text
-  h.setSession({ id: 's1', agent: 'antigravity', liveState: 'idle' });
+});
+
+test('Diktat im Chat: Der Text wächst an der Schreibmarke und alles drumherum bleibt stehen', () => {
+  const h = setupComposerHarness();
+  const input = h.elements.get('c2-comp-input'), send = h.elements.get('c2-comp-send');
+  const say = (kind, text) => h.composer.dictation(kind, 's1', text);
+  h.setSession({ id: 's1', agent: 'claude', liveState: 'idle' });
+
   input.value = 'Prefix suffix';
   input.focus();
   input.setSelectionRange(7, 7);
-  h.composer.insertDictation('recording', '');
-  assert.equal(dictBtn.classList.contains('recording'), true);
-  h.composer.insertDictation('partial', 'Hallo');
+  h.voice.sid = 's1';
+  say('begin');
+  assert.equal(h.elements.get('chat-composer').classList.contains('is-dictating'), true);
+  assert.equal(send.disabled, false, 'Beim Sprechen darf sofort gesendet werden');
+  say('partial', 'Hallo');
   assert.equal(input.value, 'Prefix Hallosuffix');
-  h.composer.insertDictation('partial', 'Hallo Welt');
+  say('partial', 'Hallo Welt');
   assert.equal(input.value, 'Prefix Hallo Weltsuffix');
-  h.composer.insertDictation('text', 'Hallo Welt.');
+  h.voice.sid = null;
+  say('commit', 'Hallo Welt.');
   assert.equal(input.value, 'Prefix Hallo Welt. suffix');
-  assert.equal(dictBtn.classList.contains('recording'), false);
+  assert.equal(h.elements.get('chat-composer').classList.contains('is-dictating'), false);
 
-  // cancelDictation restores original selected slice
+  // Verwerfen stellt die markierte Stelle samt Markierung wieder her.
   input.value = 'foo alt bar';
   input.focus();
   input.setSelectionRange(4, 7);
-  h.composer.insertDictation('recording', '');
-  h.composer.insertDictation('partial', 'neu');
+  say('begin');
+  say('partial', 'neu');
   assert.equal(input.value, 'foo neu bar');
-  h.composer.cancelDictation();
-  assert.equal(input.value, 'foo alt bar');
-  assert.equal(input.selectionStart, 4);
-  assert.equal(input.selectionEnd, 7);
+  say('cancel');
+  assert.deepEqual([input.value, input.selectionStart, input.selectionEnd], ['foo alt bar', 4, 7]);
 
-  // setRecording(false) keeps anchors so delayed text still replaces partial cleanly
-  input.value = '';
-  input.focus();
-  input.setSelectionRange(0, 0);
-  h.composer.insertDictation('recording', '');
-  h.composer.insertDictation('partial', 'Test');
-  h.composer.setRecording(false);
-  assert.equal(dictBtn.classList.contains('recording'), false);
-  h.composer.insertDictation('text', 'Test final');
-  assert.equal(input.value, 'Test final ');
-
-  // Unfocused draft appends dictation at the end instead of index 0
+  // Ohne Fokus gehört das Diktat ans Ende.
   input.value = 'Entwurf';
   input.blur();
   input.setSelectionRange(0, 0);
-  h.composer.insertDictation('partial', 'Zusatz');
+  say('begin');
+  say('partial', 'Zusatz');
   assert.equal(input.value, 'Entwurf Zusatz');
-  h.composer.insertDictation('text', 'Zusatz.');
+  say('commit', 'Zusatz.');
   assert.equal(input.value, 'Entwurf Zusatz. ');
 });
 
-test('app.js routes Antigravity Chat dictation to Android STT (never F5), keeps recording on partial, and isolates Stop/Esc/Live', () => {
-  const h = setupAppVoiceHarness();
-
-  // 1. Composer dictation in Antigravity Chat v2 uses Android.startRecording, never F5 / MicBridge
-  h.setView('chat');
-  h.setSession({ id: 's-agy', agent: 'antigravity', liveState: 'idle' });
-  h.ctx.triggerDictation({ target: 'composer' });
-  assert.equal(h.log.startRecording.length, 1);
-  assert.equal(h.log.startMicBridge.length, 0);
-  assert.equal(h.log.sendKey.length, 0);
-
-  // 2. deckVoice('recording') shows dock-recording while keeping chat-composer visible
-  h.ctx.window.deckVoice('recording', '');
-  assert.equal(h.getRecording(), true);
-  assert.equal(h.els.get('dock-recording').hidden, false);
-  assert.equal(h.els.get('chat-composer').hidden, false);
-  assert.equal(h.els.get('action-bar').classList.contains('has-composer-rec'), true);
-
-  // 3. deckVoice('partial') MUST keep recording = true so toggle-to-stop works
-  h.ctx.window.deckVoice('partial', 'Hallo');
-  assert.equal(h.getRecording(), true);
-  assert.ok(h.log.composerCalls.some(c => c[0] === 'insertDictation' && c[1] === 'partial' && c[2] === 'Hallo'));
-
-  // Tapping mic again stops Android recording instead of starting a new one
-  h.ctx.triggerDictation({ target: 'composer' });
-  assert.equal(h.log.stopRecording, 1);
-  assert.equal(h.log.startRecording.length, 1);
-
-  // Final text commits to composer & hides dock-recording
-  h.ctx.window.deckVoice('text', 'Hallo Welt');
-  assert.equal(h.getRecording(), false);
-  assert.equal(h.els.get('dock-recording').hidden, true);
-  assert.equal(h.log.sendKey.length, 0);
-  assert.equal(h.log.pasteText.length, 0);
-
-  // 4. Esc during Android STT cancels without sending Escape/F7 to tmux
-  h.ctx.triggerDictation({ target: 'composer' });
-  h.ctx.window.deckVoice('recording', '');
-  h.ctx.window.deckVoice('partial', 'Versehen');
-  h.ctx.stopVoiceSession('escape');
-  assert.equal(h.log.sendKey.length, 0);
-  assert.equal(h.log.stopMicBridge, 0);
-  assert.ok(h.log.composerCalls.some(c => c[0] === 'cancelDictation'));
-  // Late async 'text' after Esc discard must NOT insert
-  const beforeLate = h.log.composerCalls.length;
-  h.ctx.window.deckVoice('text', 'Versehen');
-  assert.ok(!h.log.composerCalls.slice(beforeLate).some(c => c[0] === 'insertDictation' && c[1] === 'text'));
-
-  // 5. Terminal dictation in Antigravity (local STT) uses F5 MicBridge and stops with F5 (never F7)
-  h.setView('terminal');
-  h.els.get('btn-dict').click();
-  assert.deepEqual(h.log.startMicBridge, ['f5']);
-  h.ctx.window.deckVoiceBridgeReady('f5', true);
-  assert.deepEqual(h.log.sendKey, ['f5']);
-  h.ctx.window.deckMicActive(true);
-  h.els.get('btn-stop').click();
-  assert.deepEqual(h.log.sendKey, ['f5', 'f5']);
-
-  // Stale in-flight chat:voice active frame right after Stop must NOT re-open dock
-  h.ctx.onServerVoiceState('s-agy', { active: true, mode: 'dictating', phase: 'recording' });
-  assert.equal(h.els.get('dock-recording').hidden, true);
-
-  // 6. Live Voice in Chat v2 starts F6 MicBridge, hides composer on active, and hangs up cleanly with Escape
-  h.setView('chat');
-  h.ctx.triggerLiveVoice();
-  assert.deepEqual(h.log.startMicBridge, ['f5', 'f6']);
-  assert.equal(h.ctx.isLiveVoiceConnecting(), true);
-  h.ctx.window.deckVoiceBridgeReady('f6', true);
-  assert.deepEqual(h.log.sendKey, ['f5', 'f5', 'f6']);
-  h.ctx.window.deckMicActive(true);
-  assert.equal(h.ctx.isLiveVoiceActive(), true);
-  assert.equal(h.els.get('chat-composer').hidden, true);
-  assert.equal(h.els.get('dock-recording').hidden, false);
-  assert.equal(h.els.get('dock-recording').classList.contains('is-live'), true);
-
-  h.els.get('btn-stop').click();
-  assert.deepEqual(h.log.sendKey, ['f5', 'f5', 'f6', 'escape']);
-  assert.equal(h.els.get('chat-composer').hidden, false);
-  assert.equal(h.els.get('dock-recording').hidden, true);
-
-  // 7. When OpenRouter MAI-Transcribe 2.5 cloud STT is configured, Terminal dictation uses Cloud STT
-  h.setView('terminal');
-  h.ctx.serverSettings.stt = { provider: 'openrouter', language: 'ru', cloudReady: true };
-  h.ctx.config.stt = 'openrouter';
-  const beforeRec = h.log.startRecording.length;
-  h.els.get('btn-dict').click();
-  assert.equal(h.log.startRecording.length, beforeRec + 1);
-  assert.equal(h.log.startRecording[beforeRec].mode, 'cloud');
-  assert.equal(h.log.startRecording[beforeRec].lang, 'ru');
+test('Diktat im Chat: Tippen während des Sprechens verliert nichts und wird nie überschrieben', () => {
+  const h = setupComposerHarness();
+  const input = h.elements.get('c2-comp-input');
+  const type = (value, at) => { input.value = value; input.setSelectionRange(at, at); input.dispatch('input'); };
+  h.setSession({ id: 's1', agent: 'claude', liveState: 'idle' });
+  input.value = 'A B';
+  input.focus();
+  input.setSelectionRange(3, 3);
+  h.voice.sid = 's1';
+  h.composer.dictation('begin', 's1');
+  h.composer.dictation('partial', 's1', 'eins zwei');
+  assert.equal(input.value, 'A B eins zwei');
+  type('Ax B eins zwei', 2);                                   // davor getippt: Bereich rutscht mit
+  h.composer.dictation('partial', 's1', 'eins zwei drei');
+  assert.equal(input.value, 'Ax B eins zwei drei');
+  type('Ax B EINS zwei drei', 9);                              // im diktierten Text korrigiert
+  h.composer.dictation('partial', 's1', 'eins zwei drei vier');
+  assert.match(input.value, /EINS/);
+  assert.match(input.value, /vier/);
+  h.composer.dictation('commit', 's1', 'Eins zwei drei vier.');
+  assert.match(input.value, /EINS/, 'Die Korrektur bleibt stehen');
+  assert.match(input.value, /zwei drei/);
 });
 
-test('Continuous dictation fallback accumulates across pauses and native supportsContinuousVoice delegates to Android', () => {
-  // 1. Older APK fallback (no supportsContinuousVoice): multi-segment accumulation across brief pauses
-  const h = setupAppVoiceHarness();
-  h.setView('chat');
-  h.setSession({ id: 's-agy', agent: 'antigravity', liveState: 'idle' });
-
-  h.ctx.triggerDictation({ target: 'composer' });
-  assert.equal(h.log.startRecording.length, 1);
-  h.ctx.window.deckVoice('recording', '');
-  h.ctx.window.deckVoice('partial', 'Erster Satz');
-  // Segment 1 ends on brief pause -> must NOT finalize or hide dock, must schedule restart
-  h.ctx.window.deckVoice('text', 'Erster Satz');
-  assert.equal(h.getRecording(), true);
-  assert.equal(h.els.get('dock-recording').hidden, false);
-  assert.ok(h.ctx._lastTimeout && h.ctx._lastTimeout.ms === 140);
-  h.ctx._lastTimeout.fn();
-  assert.equal(h.log.startRecording.length, 2);
-
-  // Brief silence error during pause -> must restart instead of aborting
-  h.ctx.window.deckVoice('error', 'Keine Sprache erkannt.');
-  assert.equal(h.getRecording(), true);
-  assert.ok(h.ctx._lastTimeout && h.ctx._lastTimeout.ms === 180);
-  h.ctx._lastTimeout.fn();
-  assert.equal(h.log.startRecording.length, 3);
-
-  // Segment 2 arrives -> preview combines segment 1 + segment 2
-  h.ctx.window.deckVoice('partial', 'zweiter Satz');
-  assert.ok(h.log.composerCalls.some(c => c[0] === 'insertDictation' && c[1] === 'partial' && c[2] === 'Erster Satz zweiter Satz'));
-
-  // User taps Stop -> calls Android.stopRecording and final 'text' commits combined string
-  h.ctx.triggerDictation({ target: 'composer' });
-  assert.equal(h.log.stopRecording, 1);
-  h.ctx.window.deckVoice('text', 'zweiter Satz fertig');
-  assert.equal(h.getRecording(), false);
-  assert.equal(h.els.get('dock-recording').hidden, true);
-  assert.ok(h.log.composerCalls.some(c => c[0] === 'insertDictation' && c[1] === 'text' && c[2] === 'Erster Satz zweiter Satz fertig'));
-
-  // 2. Native continuous APK (supportsContinuousVoice() === true): skips JS restart loop
-  const h2 = setupAppVoiceHarness();
-  h2.ctx.Android.supportsContinuousVoice = () => true;
-  h2.setView('chat');
-  h2.setSession({ id: 's-agy', agent: 'antigravity', liveState: 'idle' });
-  h2.ctx.triggerDictation({ target: 'composer' });
-  h2.ctx.window.deckVoice('recording', '');
-  h2.ctx.window.deckVoice('text', 'Nativer Gesamtsatz');
-  assert.equal(h2.getRecording(), false);
-  assert.equal(h2.log.startRecording.length, 1);
-  assert.ok(h2.log.composerCalls.some(c => c[0] === 'insertDictation' && c[1] === 'text' && c[2] === 'Nativer Gesamtsatz'));
+test('Diktat im Chat: Nach einem Chatwechsel landet der Text im richtigen Entwurf', () => {
+  const h = setupComposerHarness();
+  const input = h.elements.get('c2-comp-input');
+  h.setSession({ id: 's1', agent: 'claude', liveState: 'idle' });
+  input.value = '';
+  h.composer.dictation('begin', 's1');
+  h.composer.dictation('partial', 's1', 'für Chat eins');
+  h.setSession({ id: 's2', agent: 'claude', liveState: 'idle' });
+  assert.equal(input.value, '');
+  h.composer.dictation('commit', 's1', 'Für Chat eins.');
+  assert.equal(input.value, '', 'Der zweite Chat bleibt leer');
+  assert.match(h.draft('s1'), /Für Chat eins\./);
+  assert.equal(h.calls.toasts.length, 1);
 });
 
-test('Live Voice in Chat activates without deckMicActive(true) (PulseAudio), survives idle deckMicActive(false), and syncs server phases', () => {
-  const h = setupAppVoiceHarness();
-  h.setView('chat');
-  h.setSession({ id: 's-agy', agent: 'antigravity', liveState: 'idle' });
+test('voice.js: Tippen, Sprechen, Fertig – Text wächst live und wird nie von selbst gesendet', () => {
+  const h = setupVoice();
+  assert.equal(h.V.start({ target: 'composer', sessionId: 's1' }), true);
+  const start = h.last('dict:start');
+  assert.deepEqual([start.target, start.sessionId, start.handsFree], ['composer', 's1', true]);
+  h.say('listening', '');
+  h.say('listening', 'hallo');
+  h.say('listening', 'hallo welt');
+  h.V.finish();
+  assert.equal(h.last('dict:stop').id, start.id);
+  h.say('finishing', 'hallo welt');
+  h.say('done', 'Hallo Welt.');
+  assert.deepEqual(h.log.composer, [['begin', 's1'], ['partial', 's1', 'hallo'], ['partial', 's1', 'hallo welt'], ['partial', 's1', 'hallo welt'], ['commit', 's1', 'Hallo Welt.']]);
+  assert.deepEqual(h.log.submitted, []);
+  assert.equal(h.V.active, false);
+  assert.deepEqual(h.log.disarmed, [start.id]);
 
-  // Tap Live in Chat -> immediately shows connecting dock and hides composer
+  // Gesendet wird nur, wenn der Nutzer es ausdrücklich verlangt hat – und dann erst mit dem fertigen Text.
+  h.V.start({ target: 'composer', sessionId: 's1' });
+  h.V.finish({ sendAfter: true });
+  assert.deepEqual(h.log.submitted, []);
+  h.say('done', 'Bitte bauen.');
+  assert.deepEqual(h.log.submitted, ['s1']);
+});
+
+test('voice.js: Verwerfen, Stille und verspätete Nachrichten', () => {
+  const h = setupVoice();
+  h.V.start({ target: 'composer', sessionId: 's1' });
+  const id = h.V.run.id;
+  h.say('listening', 'weg damit');
+  h.V.cancel();
+  assert.equal(h.last('dict:cancel').id, id);
+  assert.deepEqual(h.log.composer.at(-1), ['cancel', 's1']);
+  h.V.onMessage({ type: 'dict', id, phase: 'done', text: 'weg damit' });
+  assert.deepEqual(h.log.composer.at(-1), ['cancel', 's1'], 'Verspäteter Text eines verworfenen Diktats zählt nicht');
+
+  h.V.start({ target: 'composer', sessionId: 's1' });
+  h.pass(2000);
+  h.V.finish();
+  h.say('done', '', { code: 'silence' });
+  assert.equal(h.log.toasts.at(-1).text, 'dict_err_silence');
+
+  // 90 Sekunden ohne neues Wort: von selbst fertig, nichts läuft ewig weiter.
+  h.V.start({ target: 'composer', sessionId: 's1' });
+  h.say('listening', 'noch da');
+  h.pass(91000);
+  assert.equal(h.V.run.phase, 'finishing');
+});
+
+test('voice.js: Abgerissene Erkennung – Text bleibt, „Nochmal umwandeln“ nimmt dieselbe Aufnahme', () => {
+  const h = setupVoice();
+  h.V.start({ target: 'composer', sessionId: 's1' });
+  const id = h.V.run.id;
+  h.say('listening', 'erster Teil');
+  h.say('error', 'erster Teil', { code: 'network', retry: true });
+  assert.equal(h.V.active, false);
+  const toast = h.log.toasts.at(-1);
+  assert.deepEqual([toast.text, toast.action, toast.sticky], ['dict_err_network', 'dict_retry', true]);
+  assert.deepEqual(h.log.disarmed, [], 'Die Aufnahme darf noch nicht verworfen sein');
+  toast.onAction();
+  assert.equal(h.last('dict:retry').id, id);
+  assert.equal(h.last('dict:stop').id, id);
+  h.say('done', 'Erster Teil und zweiter Teil.');
+  assert.deepEqual(h.log.composer.at(-1), ['commit', 's1', 'Erster Teil und zweiter Teil.']);
+  assert.deepEqual(h.log.disarmed, [id]);
+});
+
+test('voice.js: Ohne Verbindung wartet der Start, danach kommt eine klare Meldung', () => {
+  const h = setupVoice({ connected: false });
+  h.V.start({ target: 'terminal', sessionId: 's1' });
+  assert.equal(h.log.sent.length, 0);
+  h.pass(3000);
+  h.online(true);
+  assert.equal(h.log.sent[0].type, 'dict:start');
+  h.V.cancel();
+  h.log.sent.length = 0;
+  h.ctx.DeckVoice.onSocketClosed();
+  const off = setupVoice({ connected: false });
+  off.V.start({ target: 'composer', sessionId: 's1' });
+  off.pass(9000);
+  assert.equal(off.V.active, false);
+  assert.equal(off.log.toasts.at(-1).text, 'dict_err_network');
+});
+
+test('voice.js: Berechtigung – erst fragen, dann von selbst loslegen; Ablehnung wird erklärt', () => {
+  let state = 'ask';
+  const h = setupVoice({ micArm: () => state });
+  assert.equal(h.V.start({ target: 'composer', sessionId: 's1' }), false);
+  assert.equal(h.log.sent.length, 0);
+  state = 'ok';
+  h.ctx.deckMicPermission(true);
+  assert.equal(h.last('dict:start').sessionId, 's1');
+  h.V.cancel();
+  state = 'ask';
+  h.V.start({ target: 'composer', sessionId: 's1' });
+  h.ctx.deckMicPermission(false);
+  assert.equal(h.log.toasts.at(-1).text, 'dict_err_permission');
+  assert.equal(h.V.active, false);
+});
+
+test('voice.js: Text, der nicht ins Terminal durfte, wartet und geht nicht verloren', async () => {
+  const h = setupVoice();
+  h.V.start({ target: 'terminal', sessionId: 's1' });
+  h.say('done', 'Ja, mach das.', { mode: 'scribe', inserted: false, code: 'dialog' });
+  assert.equal(h.V.waitingFor('s1').text, 'Ja, mach das.');
+  h.insertOk(false);
+  await h.V.useWaiting('s1');
+  assert.equal(h.V.waitingFor('s1').text, 'Ja, mach das.', 'Solange die Frage offen ist, bleibt der Text liegen');
+  h.insertOk(true);
+  await h.V.useWaiting('s1');
+  assert.equal(h.V.waitingFor('s1'), null);
+  // Direktmodus: Claude Code hat den Text selbst in seine Eingabe geschrieben.
+  h.V.start({ target: 'terminal', sessionId: 's1' });
+  h.say('done', 'steht schon da', { mode: 'direct' });
+  assert.equal(h.V.waitingFor('s1'), null);
+});
+
+test('voice.js: Eigener Cloud-Anbieter läuft durch dieselbe Taste', () => {
+  const h = setupVoice({ cloud: true });
+  h.V.start({ target: 'composer', sessionId: 's1' });
+  assert.deepEqual(h.log.native[0], ['start', 'cloud', 'de']);
+  assert.equal(h.log.sent.length, 0, 'Claude Code bleibt dabei außen vor');
+  h.ctx.deckVoice('recording', '');
+  h.V.finish();
+  assert.deepEqual(h.log.native[1], ['stop']);
+  h.ctx.deckVoice('transcribing', '');
+  h.ctx.deckVoice('text', 'Aus der Cloud.');
+  assert.deepEqual(h.log.composer.at(-1), ['commit', 's1', 'Aus der Cloud.']);
+  assert.equal(h.V.active, false);
+});
+
+test('Leiste: Diktat im Terminal ersetzt die Tasten, im Chat bleibt das Eingabefeld', () => {
+  const voice = { run: null, holding: false, waitingFor: () => null, useWaiting: () => {} };
+  const h = setupAppVoiceHarness({ voice });
+  h.setSession({ id: 's1', agent: 'claude', liveState: 'idle' });
+  h.ctx.syncDock();
+  assert.deepEqual([h.hidden('chat-composer'), h.hidden('voice-strip')], [false, true]);
+  voice.run = { target: 'composer', sessionId: 's1', phase: 'listening', text: 'hallo' };
+  h.ctx.syncDock();
+  assert.deepEqual([h.hidden('chat-composer'), h.hidden('voice-strip')], [false, true]);
+
+  h.setView('terminal');
+  voice.run = { target: 'terminal', sessionId: 's1', phase: 'listening', text: 'im Terminal' };
+  voice.holding = true;
+  h.ctx.syncDock();
+  assert.deepEqual([h.hidden('dock-main'), h.hidden('voice-strip')], [false, true], 'Die gehaltene Taste darf nicht verschwinden');
+  voice.holding = false;
+  h.ctx.syncDock();
+  assert.deepEqual([h.hidden('dock-main'), h.hidden('voice-strip'), h.els.get('voice-words').textContent, h.doneLabel.textContent], [true, false, 'im Terminal', 'Fertig']);
+  voice.run.phase = 'finishing';
+  h.ctx.syncDock();
+  assert.equal(h.els.get('voice-done').disabled, true);
+
+  // Wartender Text: Leiste bietet ihn an und reicht ihn nach, sobald die Frage beantwortet ist.
+  const used = [];
+  voice.run = null;
+  const pending = { text: 'später einfügen', state: '' };
+  voice.waitingFor = () => pending;
+  voice.useWaiting = id => used.push(id);
+  h.setSession({ id: 's1', agent: 'claude', liveState: 'input' });
+  h.ctx.syncDock();
+  assert.deepEqual([h.hidden('voice-strip'), h.doneLabel.textContent, used.length], [false, 'Einfügen', 0]);
+  h.setSession({ id: 's1', agent: 'claude', liveState: 'idle' });
+  h.ctx.syncDock();
+  assert.deepEqual(used, ['s1']);
+});
+
+test('Einfügen ins Terminal: offene Frage ist kein Fehler, der Text bleibt beim Nutzer', async () => {
+  const h = setupAppVoiceHarness({ voice: { run: null } });
+  assert.equal(await h.ctx.insertIntoSession('s1', 'Text'), true);
+  assert.deepEqual(JSON.parse(JSON.stringify(h.log.posts[0])), { url: '/sessions/s1/paste', body: { text: 'Text', dictation: true } });
+  h.setAnswer(async () => { throw Object.assign(new Error('Dialog offen'), { status: 409 }); });
+  assert.equal(await h.ctx.insertIntoSession('s1', 'Text'), false);
+  assert.equal(h.log.toasts.length, 0);
+});
+
+test('Live-Gespräch mit Antigravity: erst Berechtigung, dann F6, sauber beenden', () => {
+  const voice = { run: null, finish: () => { voice.finished = true; } };
+  const h = setupAppVoiceHarness({ voice });
   h.ctx.triggerLiveVoice();
+  assert.equal(voice.finished, true, 'Ein laufendes Diktat wird vorher abgeschlossen');
+  assert.equal(h.log.permission, 1);
+  assert.deepEqual(h.log.keys, [], 'Vor der Berechtigung geht keine Taste raus');
   assert.equal(h.ctx.isLiveVoiceConnecting(), true);
-  assert.equal(h.els.get('chat-composer').hidden, true);
-  assert.equal(h.els.get('dock-recording').hidden, false);
-  assert.equal(h.els.get('dock-recording').classList.contains('is-live'), true);
+  assert.deepEqual([h.hidden('chat-composer'), h.hidden('voice-strip'), h.els.get('voice-strip').classList.contains('is-live')], [true, false, true]);
 
-  // Bridge ready sends F6 and marks Live active immediately (PulseAudio never connects to TCP 4714)
-  h.ctx.window.deckVoiceBridgeReady('f6', true);
-  assert.deepEqual(h.log.sendKey, ['f6']);
-  assert.equal(h.ctx.isLiveVoiceActive(), true);
-  assert.equal(h.els.get('dock-recording').hidden, false);
-
-  // Idle deckMicActive(false) MUST NOT tear down active Live Voice
-  h.ctx.window.deckMicActive(false);
-  assert.equal(h.ctx.isLiveVoiceActive(), true);
-  assert.equal(h.els.get('dock-recording').hidden, false);
-
-  // Server chat:voice phase updates label and clears cleanly when voice ends
+  h.ctx.startLiveKey();
+  assert.deepEqual(h.log.keys, ['f6']);
   h.ctx.onServerVoiceState('s-agy', { active: true, mode: 'live', phase: 'speaking', startedAt: Date.now() });
-  assert.match(h.els.get('rec-label').textContent, /spricht|speaking/i);
+  assert.equal(h.ctx.isLiveVoiceActive(), true);
+  assert.match(h.els.get('voice-words').textContent, /spricht/i);
+  assert.equal(h.ctx._lastTimeout, null, 'Die Wartezeit ist abgeräumt');
 
-  h.ctx.onServerVoiceState('s-agy', null);
-  assert.equal(h.ctx.isLiveVoiceActive(), false);
-  assert.equal(h.els.get('dock-recording').hidden, true);
-  assert.equal(h.els.get('chat-composer').hidden, false);
+  h.ctx.toggleLiveVoiceMute();
+  h.ctx.stopVoiceSession();
+  assert.deepEqual(h.log.keys, ['f6', 'f6', 'escape']);
+  h.ctx.onServerVoiceState('s-agy', { active: true, mode: 'live', phase: 'listening' });
+  assert.equal(h.ctx.isLiveVoiceActive(), false, 'Ein altes Bild nach dem Auflegen öffnet die Leiste nicht wieder');
+  assert.deepEqual([h.hidden('voice-strip'), h.hidden('chat-composer')], [true, false]);
 
-  // Server voice error clears state and notifies via toast
+  // Kommt nie eine Bestätigung, endet das Warten von selbst.
   h.ctx.triggerLiveVoice();
-  h.ctx.window.deckVoiceBridgeReady('f6', true);
+  h.ctx._lastTimeout.fn();
+  assert.equal(h.ctx.isLiveVoiceConnecting(), false);
   h.ctx.onServerVoiceState('s-agy', null, 'playback failed: Host is down');
-  assert.equal(h.ctx.isLiveVoiceActive(), false);
-  assert.ok(h.log.toasts.some(m => /playback failed/i.test(m)));
+  assert.match(h.log.toasts.at(-1), /playback failed/);
 });
 
 test('chat-interact renders interactive Live Voice card with controls, suppresses overlay, and keeps real approvals visible', () => {
@@ -578,7 +661,7 @@ test('chat-interact renders interactive Live Voice card with controls, suppresse
     get: () => host._innerHTML || '',
     set: v => { host._innerHTML = String(v || ''); if (!v) host.children = []; }
   });
-  const drawerBtn = reg(createElement('chat-drawer-btn', 'button'));
+  reg(createElement('chat-drawer-btn', 'button'));
 
   const state = {
     interaction: { sig: 'ov1', kind: 'overlay', title: 'Voice', options: [], lines: [] },

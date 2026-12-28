@@ -1,0 +1,6 @@
+#!/data/data/app.agdeck/files/usr/bin/bash
+# agdeck-robust: deck-brain v1
+# Gemeinsames Gedächtnis aller Agenten von Agent Deck, auch ohne laufende App.
+P=/data/data/app.agdeck/files/usr
+export PREFIX="${PREFIX:-$P}"
+exec "$PREFIX/bin/node" "$PREFIX/opt/agent-deck/server/brain-cli.mjs" "$@"

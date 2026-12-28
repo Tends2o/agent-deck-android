@@ -86,7 +86,7 @@ test('Outbox lifecycle: queued -> sending -> sent -> delivered via exact match a
 test('Outbox persists across restart, marks orphaned sending as failed, handles 90s timeout & ended session', async () => {
   const dir = makeTmpDir();
   let now = 200000;
-  let ob1 = createOutbox({ stateDir: dir, nowFn: () => now, checkIntervalMs: 0 });
+  const ob1 = createOutbox({ stateDir: dir, nowFn: () => now, checkIntervalMs: 0 });
   ob1.enqueue('s1', { clientMsgId: 'm_send', text: 'sending orphan', state: 'sending' });
   ob1.enqueue('s1', { clientMsgId: 'm_sent', text: 'awaiting ack', state: 'sent' });
   ob1.enqueue('s1', { clientMsgId: 'm_q', text: 'waiting idle', state: 'queued' });
@@ -116,4 +116,41 @@ test('Outbox persists across restart, marks orphaned sending as failed, handles 
     ob2.stop();
     fs.rmSync(dir, { recursive: true, force: true });
   }
+});
+
+test('Nachricht in der Warteschlange des Agenten gilt nicht nach 90 s als verloren', async () => {
+  const dir = makeTmpDir();
+  let now = 1000;
+  const ob = createOutbox({ stateDir: dir, nowFn: () => now, checkIntervalMs: 0 });
+  try {
+    ob.enqueue('s1', { clientMsgId: 'c1', text: 'danach bitte testen', state: 'sent' });
+    ob.onQueueOperation('s1', { operation: 'enqueue', content: 'danach bitte testen' });
+    now += 10 * 60_000;
+    assert.equal(ob.checkTimeouts(now), 0);
+    assert.deepEqual([ob.list('s1')[0].state, ob.list('s1')[0].accepted, ob.hasOpen('s1')], ['sent', true, true]);
+    ob.onUserItem('s1', { text: 'danach bitte testen' });
+    assert.equal(ob.list('s1').length, 0);
+
+    // Endet die Sitzung vorher, ist die Warteschlange des Agenten weg – das muss der Nutzer erfahren.
+    ob.enqueue('s1', { clientMsgId: 'c2', text: 'noch etwas', state: 'sent' });
+    ob.onQueueOperation('s1', { operation: 'enqueue', content: 'noch etwas' });
+    await ob.drainOnIdle('s1', { isEnded: true });
+    assert.equal(ob.list('s1')[0].state, 'failed');
+  } finally { ob.stop(); fs.rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('Doch noch angekommene Nachricht verschwindet aus „fehlgeschlagen“ und wird nicht doppelt geschickt', () => {
+  const dir = makeTmpDir();
+  let now = 1000;
+  const ob = createOutbox({ stateDir: dir, nowFn: () => now, checkIntervalMs: 0 });
+  try {
+    ob.enqueue('s1', { clientMsgId: 'c1', text: 'langsam', state: 'sent' });
+    now += 91_000;
+    ob.checkTimeouts(now);
+    assert.equal(ob.list('s1')[0].state, 'failed');
+    ob.onUserItem('s1', { text: 'etwas anderes' });
+    assert.equal(ob.list('s1').length, 1);
+    ob.onUserItem('s1', { text: 'langsam' });
+    assert.equal(ob.list('s1').length, 0);
+  } finally { ob.stop(); fs.rmSync(dir, { recursive: true, force: true }); }
 });

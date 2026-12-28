@@ -1,11 +1,13 @@
 package de.privat.agentendeck.local;
 
 import android.app.Activity;
+import android.app.AlertDialog;
+import android.app.PendingIntent;
 import android.content.Context;
+import android.content.Intent;
+import android.content.res.Configuration;
 import android.graphics.Bitmap;
-import android.graphics.Canvas;
 import android.graphics.Color;
-import android.graphics.Rect;
 import android.graphics.Typeface;
 import android.graphics.drawable.ClipDrawable;
 import android.graphics.drawable.ColorDrawable;
@@ -13,7 +15,6 @@ import android.graphics.drawable.Drawable;
 import android.graphics.drawable.GradientDrawable;
 import android.graphics.drawable.LayerDrawable;
 import android.net.Uri;
-import android.net.http.SslError;
 import android.os.Handler;
 import android.os.Looper;
 import android.os.SystemClock;
@@ -24,22 +25,10 @@ import android.util.TypedValue;
 import android.view.Gravity;
 import android.view.KeyEvent;
 import android.view.MotionEvent;
-import android.view.PixelCopy;
 import android.view.View;
-import android.view.Window;
 import android.view.inputmethod.EditorInfo;
 import android.view.inputmethod.InputMethodManager;
-import android.webkit.CookieManager;
-import android.webkit.DownloadListener;
-import android.webkit.JsPromptResult;
-import android.webkit.JsResult;
-import android.webkit.SslErrorHandler;
 import android.webkit.ValueCallback;
-import android.webkit.WebChromeClient;
-import android.webkit.WebResourceRequest;
-import android.webkit.WebSettings;
-import android.webkit.WebView;
-import android.webkit.WebViewClient;
 import android.widget.EditText;
 import android.widget.FrameLayout;
 import android.widget.LinearLayout;
@@ -56,18 +45,28 @@ import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Locale;
+import java.util.Map;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicInteger;
-import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 import org.json.JSONArray;
 import org.json.JSONObject;
-import org.json.JSONTokener;
+import org.mozilla.geckoview.AllowOrDeny;
+import org.mozilla.geckoview.GeckoResult;
+import org.mozilla.geckoview.GeckoRuntime;
+import org.mozilla.geckoview.GeckoRuntimeSettings;
+import org.mozilla.geckoview.GeckoSession;
+import org.mozilla.geckoview.GeckoSessionSettings;
+import org.mozilla.geckoview.GeckoView;
+import org.mozilla.geckoview.WebExtension;
+import org.mozilla.geckoview.WebResponse;
 
 /**
- * GPU-accelerated multi-tab Android WebView browser embedded in MainActivity
- * with direct loopback automation support for the deck-browser CLI.
+ * Multi-tab Mozilla GeckoView (Firefox engine) browser embedded in MainActivity
+ * with built-in WebExtension bridge and direct loopback automation support for deck-browser.
  */
 public final class NativeBrowserView extends FrameLayout {
 
@@ -79,6 +78,7 @@ public final class NativeBrowserView extends FrameLayout {
         void onRequestFileChooser(ValueCallback<Uri[]> callback);
         void onDownloadRequested(String url, String userAgent, String contentDisposition, String mimeType);
         void onHaptic();
+        GeckoResult<Intent> onStartIntentSenderForResult(PendingIntent intent);
     }
 
     static final class ApiError extends Exception {
@@ -92,6 +92,10 @@ public final class NativeBrowserView extends FrameLayout {
         }
     }
 
+    private static final String EXT_ID = "deck-browser@agdeck.local";
+    private static final String EXT_LOCATION = "resource://android/assets/deck_ext/";
+    private static final String EXT_NATIVE_APP = "deckBrowser";
+
     private static final Pattern CHECKOUT_RE = Pattern.compile(
             "\\b(kostenpflichtig\\s+bestellen|zahlungspflichtig\\s+bestellen|verbindlich\\s+bestellen|"
             + "jetzt\\s+kaufen|kauf\\s+abschlie(?:ß|ss)en|bestellung\\s+(?:abschicken|absenden|aufgeben)|"
@@ -101,19 +105,76 @@ public final class NativeBrowserView extends FrameLayout {
 
     private static final int MAX_TABS = 12;
 
+    // Process-wide GeckoRuntime singleton (GeckoView permits only one GeckoRuntime per process)
+    private static GeckoRuntime sRuntime;
+    private static volatile WebExtension sBuiltInExt;
+    private static volatile CompletableFuture<WebExtension> sExtFuture;
+
     private static final class BrowserTab {
         final String id;
-        final WebView webView;
+        final GeckoSession session;
+        final Object portLock = new Object();
+        final ConcurrentHashMap<Integer, CompletableFuture<JSONObject>> pendingRpc = new ConcurrentHashMap<>();
+        volatile WebExtension.Port port;
+        volatile boolean extAttached;
         volatile String url = "about:blank";
         volatile String title = "";
         volatile boolean loading;
+        volatile boolean loadedOnce;
         volatile boolean canGoBack;
         volatile boolean canGoForward;
         volatile int loadSeq;
 
-        BrowserTab(String id, WebView webView) {
+        BrowserTab(String id, GeckoSession session) {
             this.id = id;
-            this.webView = webView;
+            this.session = session;
+        }
+
+        void attachPort(WebExtension.Port p) {
+            synchronized (portLock) {
+                this.port = p;
+                p.setDelegate(new WebExtension.PortDelegate() {
+                    @Override
+                    public void onPortMessage(Object message, WebExtension.Port srcPort) {
+                        try {
+                            JSONObject reply = (message instanceof JSONObject)
+                                    ? (JSONObject) message
+                                    : new JSONObject(String.valueOf(message));
+                            int reqId = reply.optInt("id", -1);
+                            CompletableFuture<JSONObject> fut = pendingRpc.remove(reqId);
+                            if (fut != null) fut.complete(reply);
+                        } catch (Throwable ignored) {}
+                    }
+
+                    @Override
+                    public void onDisconnect(WebExtension.Port srcPort) {
+                        synchronized (portLock) {
+                            if (port == srcPort) {
+                                port = null;
+                            }
+                            portLock.notifyAll();
+                        }
+                        Exception err = new IllegalStateException("Bridge-Port getrennt (Navigation/Reload).");
+                        for (Map.Entry<Integer, CompletableFuture<JSONObject>> e : pendingRpc.entrySet()) {
+                            CompletableFuture<JSONObject> fut = pendingRpc.remove(e.getKey());
+                            if (fut != null) fut.completeExceptionally(err);
+                        }
+                    }
+                });
+                portLock.notifyAll();
+            }
+        }
+
+        void failAllPending(String reason) {
+            synchronized (portLock) {
+                port = null;
+                portLock.notifyAll();
+            }
+            Exception err = new IllegalStateException(reason);
+            for (Map.Entry<Integer, CompletableFuture<JSONObject>> e : pendingRpc.entrySet()) {
+                CompletableFuture<JSONObject> fut = pendingRpc.remove(e.getKey());
+                if (fut != null) fut.completeExceptionally(err);
+            }
         }
     }
 
@@ -122,6 +183,7 @@ public final class NativeBrowserView extends FrameLayout {
     private final Object opLock = new Object();
     private final Object waitMonitor = new Object();
     private final AtomicInteger tabSeq = new AtomicInteger(1);
+    private final AtomicInteger rpcSeq = new AtomicInteger(1);
     private final AtomicInteger abortGen = new AtomicInteger(0);
     private final List<BrowserTab> tabs = new ArrayList<>();
 
@@ -159,6 +221,7 @@ public final class NativeBrowserView extends FrameLayout {
     private final TextView bannerResumeBtn;
     private final TextView bannerStopBtn;
     private final FrameLayout webContainer;
+    private GeckoView geckoView;
     private final TextView emptyHint;
     private final LinearLayout tabOverlay;
     private final LinearLayout tabCard;
@@ -185,9 +248,6 @@ public final class NativeBrowserView extends FrameLayout {
         setClickable(true);
         setDescendantFocusability(FOCUS_BLOCK_DESCENDANTS);
         setBackgroundColor(cBg);
-
-        CookieManager cm = CookieManager.getInstance();
-        cm.setAcceptCookie(true);
 
         mainColumn = new LinearLayout(ctx);
         mainColumn.setOrientation(LinearLayout.VERTICAL);
@@ -272,7 +332,7 @@ public final class NativeBrowserView extends FrameLayout {
         stopLp.leftMargin = dp(6);
         statusBanner.addView(bannerStopBtn, stopLp);
 
-        // 4. Web Container
+        // 4. Web Container (GeckoView is added lazily in ensureInitializedOnUi)
         webContainer = new FrameLayout(ctx);
         mainColumn.addView(webContainer, new LinearLayout.LayoutParams(LayoutParams.MATCH_PARENT, 0, 1.0f));
 
@@ -392,6 +452,12 @@ public final class NativeBrowserView extends FrameLayout {
         return d;
     }
 
+    private static int preferredColorSchemeFor(String modeName) {
+        return "light".equals(modeName)
+                ? GeckoRuntimeSettings.COLOR_SCHEME_LIGHT
+                : GeckoRuntimeSettings.COLOR_SCHEME_DARK;
+    }
+
     void applyTheme(String modeName) {
         this.themeMode = modeName == null ? "dark" : modeName;
         boolean light = "light".equals(this.themeMode);
@@ -415,6 +481,16 @@ public final class NativeBrowserView extends FrameLayout {
             addrEdit.setHintTextColor(cMuted);
             addrEdit.setBackground(makeRectBg(cField, cBorder, dp(8), dp(1)));
             emptyHint.setTextColor(cMuted);
+            emptyHint.setBackgroundColor(cBg);
+
+            if (geckoView != null) {
+                geckoView.coverUntilFirstPaint(cBg);
+            }
+            if (sRuntime != null) {
+                try {
+                    sRuntime.getSettings().setPreferredColorScheme(preferredColorSchemeFor(this.themeMode));
+                } catch (Throwable ignored) {}
+            }
 
             LayerDrawable progressDrawable = new LayerDrawable(new Drawable[]{
                     new ColorDrawable(Color.TRANSPARENT),
@@ -459,6 +535,12 @@ public final class NativeBrowserView extends FrameLayout {
 
     private String t(String key, Object... args) {
         return DeckStrings.t(getContext(), key, args);
+    }
+
+    void onHostConfigurationChanged(Configuration newConfig) {
+        if (sRuntime != null && newConfig != null) {
+            try { sRuntime.configurationChanged(newConfig); } catch (Throwable ignored) {}
+        }
     }
 
     void setDockedBounds(boolean visible, int left, int top, int right, int bottom) {
@@ -544,8 +626,8 @@ public final class NativeBrowserView extends FrameLayout {
             return true;
         }
         BrowserTab t = activeTab();
-        if (t != null && t.webView.canGoBack()) {
-            t.webView.goBack();
+        if (t != null && t.canGoBack) {
+            t.session.goBack();
             return true;
         }
         return false;
@@ -559,8 +641,9 @@ public final class NativeBrowserView extends FrameLayout {
             BrowserTab t = activeTab();
             if (t == null) t = createAndSwitchTab("about:blank");
             t.url = norm;
-            t.loading = true;
-            t.webView.loadUrl(norm);
+            t.loading = !"about:blank".equals(norm);
+            t.loadedOnce = true;
+            t.session.loadUri(norm);
             updateUiToolbar();
         });
     }
@@ -568,38 +651,130 @@ public final class NativeBrowserView extends FrameLayout {
     void onHostStop() {
         ui.removeCallbacks(saveRunnable);
         saveSessionStateNow();
-        try { CookieManager.getInstance().flush(); } catch (Throwable ignored) {}
+        BrowserTab t = activeTab();
+        if (t != null) {
+            try { t.session.flushSessionState(); } catch (Throwable ignored) {}
+        }
     }
 
     void destroy() {
         destroyed = true;
         ui.removeCallbacks(saveRunnable);
         saveSessionStateNow();
-        try { CookieManager.getInstance().flush(); } catch (Throwable ignored) {}
         abortGen.incrementAndGet();
         synchronized (waitMonitor) {
             waitMonitor.notifyAll();
         }
         Runnable cleanup = () -> {
-            webContainer.removeAllViews();
+            if (geckoView != null) {
+                try { geckoView.releaseSession(); } catch (Throwable ignored) {}
+                webContainer.removeView(geckoView);
+                geckoView = null;
+            }
             for (BrowserTab tab : tabs) {
-                try {
-                    tab.webView.stopLoading();
-                    tab.webView.destroy();
-                } catch (Throwable ignored) {}
+                tab.failAllPending("Browser wurde beendet.");
+                try { tab.session.close(); } catch (Throwable ignored) {}
             }
             tabs.clear();
             activeIdx = -1;
+            if (sRuntime != null) {
+                try { sRuntime.setActivityDelegate(null); } catch (Throwable ignored) {}
+            }
         };
         if (Looper.myLooper() == Looper.getMainLooper()) cleanup.run();
         else ui.post(cleanup);
     }
 
-    // --- Tab & WebView Management (UI Thread) ---
+    // --- GeckoRuntime & Built-in WebExtension Management ---
+
+    private GeckoRuntime ensureRuntimeOnUi() {
+        if (sRuntime == null) {
+            GeckoRuntimeSettings settings = new GeckoRuntimeSettings.Builder()
+                    .javaScriptEnabled(true)
+                    .webFontsEnabled(true)
+                    .webManifest(true)
+                    .loginAutofillEnabled(true)
+                    .automaticFontSizeAdjustment(true)
+                    .doubleTapZoomingEnabled(true)
+                    .inputAutoZoomEnabled(true)
+                    .consoleOutput(false)
+                    .preferredColorScheme(preferredColorSchemeFor(this.themeMode))
+                    .build();
+            sRuntime = GeckoRuntime.create(getContext().getApplicationContext(), settings);
+        } else {
+            try {
+                sRuntime.attachTo(getContext().getApplicationContext());
+                sRuntime.getSettings().setPreferredColorScheme(preferredColorSchemeFor(this.themeMode));
+            } catch (Throwable ignored) {}
+        }
+        sRuntime.setActivityDelegate(pendingIntent -> host.onStartIntentSenderForResult(pendingIntent));
+
+        if (sBuiltInExt == null && (sExtFuture == null || sExtFuture.isCompletedExceptionally())) {
+            CompletableFuture<WebExtension> fut = new CompletableFuture<>();
+            sExtFuture = fut;
+            sRuntime.getWebExtensionController()
+                    .ensureBuiltIn(EXT_LOCATION, EXT_ID)
+                    .accept(ext -> {
+                        sBuiltInExt = ext;
+                        fut.complete(ext);
+                        ui.post(() -> {
+                            for (BrowserTab t : tabs) {
+                                attachExtensionToTabOnUi(t, ext);
+                            }
+                        });
+                    }, err -> {
+                        Throwable ex = err != null ? err : new RuntimeException("Built-in WebExtension konnte nicht geladen werden.");
+                        lastError = String.valueOf(ex.getMessage());
+                        fut.completeExceptionally(ex);
+                    });
+        }
+        return sRuntime;
+    }
+
+    private void attachExtensionToTabOnUi(BrowserTab tab, WebExtension ext) {
+        if (tab == null || ext == null || tab.extAttached) return;
+        tab.extAttached = true;
+        tab.session.getWebExtensionController().setMessageDelegate(ext, new WebExtension.MessageDelegate() {
+            @Override
+            public void onConnect(WebExtension.Port port) {
+                if (port == null || port.sender == null || !port.sender.isTopLevel()) return;
+                tab.attachPort(port);
+            }
+        }, EXT_NATIVE_APP);
+    }
+
+    private void awaitExtensionReady(int gen) throws ApiError {
+        if (sBuiltInExt != null) return;
+        CompletableFuture<WebExtension> fut = sExtFuture;
+        if (fut == null) return;
+        long deadline = SystemClock.uptimeMillis() + 10000L;
+        while (!fut.isDone()) {
+            assertAgentAllowed(gen);
+            if (SystemClock.uptimeMillis() >= deadline) break;
+            try {
+                fut.get(150L, TimeUnit.MILLISECONDS);
+                break;
+            } catch (TimeoutException ignored) {
+            } catch (Exception e) {
+                break;
+            }
+        }
+    }
+
+    // --- Tab & GeckoSession Management (UI Thread) ---
 
     private void ensureInitializedOnUi() {
         if (initialized || destroyed) return;
         initialized = true;
+        ensureRuntimeOnUi();
+
+        geckoView = new GeckoView(getContext());
+        geckoView.setViewBackend(GeckoView.BACKEND_TEXTURE_VIEW);
+        geckoView.coverUntilFirstPaint(cBg);
+        geckoView.setAutofillEnabled(true);
+        geckoView.setActivityContextDelegate(host::activity);
+        webContainer.addView(geckoView, 0, new LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT));
+
         SessionState saved = loadSessionState();
         if (saved != null) {
             if ("desktop".equals(saved.mode) || "mobile".equals(saved.mode)) {
@@ -607,23 +782,38 @@ public final class NativeBrowserView extends FrameLayout {
             }
             for (String u : saved.urls) {
                 if (tabs.size() >= MAX_TABS) break;
-                BrowserTab t = createTabInternal(null);
+                BrowserTab t = createTabInternal(null, true);
                 t.url = u;
             }
             if (!tabs.isEmpty()) {
                 int idx = Math.max(0, Math.min(tabs.size() - 1, saved.activeIndex));
                 switchToTabIndex(idx);
-                BrowserTab active = activeTab();
-                if (active != null && isHttpUrl(active.url)) {
-                    active.loading = true;
-                    active.webView.loadUrl(active.url);
-                }
             }
         }
         if (tabs.isEmpty()) {
             createAndSwitchTab("about:blank");
         }
         updateUiToolbar();
+    }
+
+    private void loadUriWhenReadyOnUi(BrowserTab tab, String targetUrl) {
+        if (tab == null || targetUrl == null || targetUrl.isEmpty() || "about:blank".equals(targetUrl)) return;
+        tab.url = targetUrl;
+        tab.loading = true;
+        tab.loadedOnce = true;
+        WebExtension ext = sBuiltInExt;
+        CompletableFuture<WebExtension> extFut = sExtFuture;
+        if (ext != null || extFut == null || extFut.isDone()) {
+            if (ext != null) attachExtensionToTabOnUi(tab, ext);
+            tab.session.loadUri(targetUrl);
+        } else {
+            extFut.whenComplete((loadedExt, err) -> ui.post(() -> {
+                if (!destroyed && tabs.contains(tab) && targetUrl.equals(tab.url)) {
+                    if (loadedExt != null) attachExtensionToTabOnUi(tab, loadedExt);
+                    tab.session.loadUri(targetUrl);
+                }
+            }));
+        }
     }
 
     private void ensureInitializedSync() {
@@ -637,75 +827,43 @@ public final class NativeBrowserView extends FrameLayout {
     }
 
     private BrowserTab createAndSwitchTab(String initialUrl) {
-        BrowserTab t = createTabInternal(initialUrl);
+        BrowserTab t = createTabInternal(initialUrl, true);
         switchToTabIndex(tabs.size() - 1);
         scheduleSaveSession();
         emitStatus();
         return t;
     }
 
-    private BrowserTab createTabInternal(String initialUrl) {
+    private GeckoSessionSettings buildSessionSettings(String targetMode) {
+        boolean desk = "desktop".equals(targetMode);
+        return new GeckoSessionSettings.Builder()
+                .usePrivateMode(false)
+                .useTrackingProtection(false)
+                .allowJavascript(true)
+                .suspendMediaWhenInactive(true)
+                .userAgentMode(desk ? GeckoSessionSettings.USER_AGENT_MODE_DESKTOP : GeckoSessionSettings.USER_AGENT_MODE_MOBILE)
+                .viewportMode(desk ? GeckoSessionSettings.VIEWPORT_MODE_DESKTOP : GeckoSessionSettings.VIEWPORT_MODE_MOBILE)
+                .build();
+    }
+
+    private BrowserTab createTabInternal(String initialUrl, boolean openNow) {
         if (tabs.size() >= MAX_TABS) {
-            // Recycle oldest non-active tab if at cap
             int removeIdx = (activeIdx == 0) ? 1 : 0;
             if (removeIdx < tabs.size()) {
                 closeTabAtIndex(removeIdx, false);
             }
         }
         String id = "t" + tabSeq.getAndIncrement();
-        WebView wv = new WebView(getContext());
-        configureWebView(wv, this.mode);
-        final BrowserTab tab = new BrowserTab(id, wv);
-        wv.setVisibility(View.INVISIBLE);
-        webContainer.addView(wv, 0, new LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT));
+        GeckoSession session = new GeckoSession(buildSessionSettings(this.mode));
+        final BrowserTab tab = new BrowserTab(id, session);
 
-        wv.setWebViewClient(new WebViewClient() {
+        session.setNavigationDelegate(new GeckoSession.NavigationDelegate() {
             @Override
-            public boolean shouldOverrideUrlLoading(WebView view, WebResourceRequest request) {
-                Uri uri = request.getUrl();
-                if (uri == null) return true;
-                String scheme = uri.getScheme() == null ? "" : uri.getScheme().toLowerCase(Locale.ROOT);
-                if ("http".equals(scheme) || "https".equals(scheme) || "about".equals(scheme)) {
-                    return false;
+            public void onLocationChange(GeckoSession s, String url,
+                    List<GeckoSession.PermissionDelegate.ContentPermission> perms, Boolean hasUserGesture) {
+                if (url != null && !url.isEmpty()) {
+                    tab.url = url;
                 }
-                if ("intent".equals(scheme)) {
-                    String fallback = parseIntentFallbackUrl(uri.toString());
-                    if (fallback != null && isHttpUrl(fallback)) {
-                        view.loadUrl(fallback);
-                        return true;
-                    }
-                    return true;
-                }
-                if ("mailto".equals(scheme) || "tel".equals(scheme) || "sms".equals(scheme)) {
-                    host.onOpenExternalUrl(uri.toString());
-                    return true;
-                }
-                return true;
-            }
-
-            @Override
-            public void onPageStarted(WebView view, String url, Bitmap favicon) {
-                tab.url = url != null ? url : tab.url;
-                tab.loading = true;
-                tab.canGoBack = view.canGoBack();
-                tab.canGoForward = view.canGoForward();
-                if (tab == activeTab()) updateUiToolbar();
-                emitStatus();
-            }
-
-            @Override
-            public void onPageFinished(WebView view, String url) {
-                tab.url = url != null ? url : tab.url;
-                String tTitle = view.getTitle();
-                if (tTitle != null && !tTitle.isEmpty()) tab.title = tTitle;
-                tab.loading = false;
-                tab.canGoBack = view.canGoBack();
-                tab.canGoForward = view.canGoForward();
-                tab.loadSeq++;
-                synchronized (waitMonitor) {
-                    waitMonitor.notifyAll();
-                }
-                try { CookieManager.getInstance().flush(); } catch (Throwable ignored) {}
                 scheduleSaveSession();
                 if (tab == activeTab()) updateUiToolbar();
                 refreshTabOverlayRows();
@@ -713,41 +871,100 @@ public final class NativeBrowserView extends FrameLayout {
             }
 
             @Override
-            public void onReceivedSslError(WebView view, SslErrorHandler handler, SslError error) {
-                handler.cancel();
+            public void onCanGoBack(GeckoSession s, boolean canGoBack) {
+                tab.canGoBack = canGoBack;
+                if (tab == activeTab()) updateUiToolbar();
+                emitStatus();
+            }
+
+            @Override
+            public void onCanGoForward(GeckoSession s, boolean canGoForward) {
+                tab.canGoForward = canGoForward;
+                if (tab == activeTab()) updateUiToolbar();
+                emitStatus();
+            }
+
+            @Override
+            public GeckoResult<AllowOrDeny> onLoadRequest(GeckoSession s, LoadRequest request) {
+                if (request == null || request.uri == null) return GeckoResult.deny();
+                Uri uri = Uri.parse(request.uri);
+                String scheme = uri.getScheme() == null ? "" : uri.getScheme().toLowerCase(Locale.ROOT);
+                if ("http".equals(scheme) || "https".equals(scheme) || "about".equals(scheme)
+                        || "data".equals(scheme) || "blob".equals(scheme) || "javascript".equals(scheme)) {
+                    return GeckoResult.allow();
+                }
+                if ("intent".equals(scheme)) {
+                    String fallback = parseIntentFallbackUrl(request.uri);
+                    if (fallback != null && isHttpUrl(fallback)) {
+                        s.loadUri(fallback);
+                    }
+                    return GeckoResult.deny();
+                }
+                if ("mailto".equals(scheme) || "tel".equals(scheme) || "sms".equals(scheme)) {
+                    host.onOpenExternalUrl(request.uri);
+                    return GeckoResult.deny();
+                }
+                return GeckoResult.deny();
+            }
+
+            @Override
+            public GeckoResult<GeckoSession> onNewSession(GeckoSession source, String uri) {
+                // Must return an UNOPENED GeckoSession so GeckoView opens it and preserves window.opener
+                BrowserTab child = createTabInternal(null, false);
+                if (uri != null && !uri.isEmpty()) child.url = uri;
+                child.loading = true;
+                child.loadedOnce = true;
+                switchToTabIndex(tabs.size() - 1);
+                scheduleSaveSession();
+                emitStatus();
+                return GeckoResult.fromValue(child.session);
             }
         });
 
-        wv.setWebChromeClient(new WebChromeClient() {
+        session.setProgressDelegate(new GeckoSession.ProgressDelegate() {
             @Override
-            public void onProgressChanged(WebView view, int newProgress) {
-                if (tab == activeTab()) {
-                    progressBar.setProgress(newProgress);
-                    progressBar.setVisibility((newProgress > 0 && newProgress < 100) ? View.VISIBLE : View.GONE);
-                }
+            public void onPageStart(GeckoSession s, String url) {
+                if (url != null && !url.isEmpty()) tab.url = url;
+                tab.loading = !"about:blank".equals(tab.url);
+                tab.loadedOnce = true;
+                if (tab == activeTab()) updateUiToolbar();
+                emitStatus();
             }
 
             @Override
-            public void onReceivedTitle(WebView view, String title) {
+            public void onPageStop(GeckoSession s, boolean success) {
+                tab.loading = false;
+                tab.loadSeq++;
+                synchronized (waitMonitor) {
+                    waitMonitor.notifyAll();
+                }
+                scheduleSaveSession();
+                if (tab == activeTab()) updateUiToolbar();
+                refreshTabOverlayRows();
+                emitStatus();
+            }
+
+            @Override
+            public void onProgressChange(GeckoSession s, int progress) {
+                if (tab == activeTab()) {
+                    progressBar.setProgress(progress);
+                    progressBar.setVisibility((progress > 0 && progress < 100) ? View.VISIBLE : View.GONE);
+                }
+            }
+        });
+
+        session.setContentDelegate(new GeckoSession.ContentDelegate() {
+            @Override
+            public void onTitleChange(GeckoSession s, String title) {
                 if (title != null) tab.title = title;
                 refreshTabOverlayRows();
                 if (tab == activeTab()) emitStatus();
             }
 
             @Override
-            public boolean onCreateWindow(WebView view, boolean isDialog, boolean isUserGesture, android.os.Message resultMsg) {
-                if (resultMsg == null || !(resultMsg.obj instanceof WebView.WebViewTransport)) return false;
-                BrowserTab child = createTabInternal(null);
-                switchToTabIndex(tabs.size() - 1);
-                ((WebView.WebViewTransport) resultMsg.obj).setWebView(child.webView);
-                resultMsg.sendToTarget();
-                return true;
-            }
-
-            @Override
-            public void onCloseWindow(WebView window) {
+            public void onCloseRequest(GeckoSession s) {
                 for (int i = 0; i < tabs.size(); i++) {
-                    if (tabs.get(i).webView == window) {
+                    if (tabs.get(i).session == s) {
                         closeTabAtIndex(i, true);
                         break;
                     }
@@ -755,66 +972,127 @@ public final class NativeBrowserView extends FrameLayout {
             }
 
             @Override
-            public boolean onShowFileChooser(WebView webView, ValueCallback<Uri[]> filePathCallback, FileChooserParams fileChooserParams) {
-                host.onRequestFileChooser(filePathCallback);
-                return true;
+            public void onFullScreen(GeckoSession s, boolean fullScreen) {
+                setFullscreen(fullScreen);
             }
 
             @Override
-            public boolean onJsAlert(WebView view, String url, String message, JsResult result) {
-                if (!isBrowserVisible()) {
-                    result.cancel();
-                    return true;
-                }
-                return super.onJsAlert(view, url, message, result);
+            public void onExternalResponse(GeckoSession s, WebResponse response) {
+                if (response == null || response.uri == null) return;
+                String disp = headerIgnoreCase(response.headers, "content-disposition");
+                String mime = headerIgnoreCase(response.headers, "content-type");
+                if (mime != null && mime.contains(";")) mime = mime.substring(0, mime.indexOf(';')).trim();
+                host.onDownloadRequested(response.uri, "", disp, mime);
             }
 
             @Override
-            public boolean onJsConfirm(WebView view, String url, String message, JsResult result) {
-                if (!isBrowserVisible()) {
-                    result.cancel();
-                    return true;
-                }
-                return super.onJsConfirm(view, url, message, result);
+            public void onCrash(GeckoSession s) {
+                recoverSession(tab);
             }
 
             @Override
-            public boolean onJsPrompt(WebView view, String url, String message, String defaultValue, JsPromptResult result) {
-                if (!isBrowserVisible()) {
-                    result.cancel();
-                    return true;
-                }
-                return super.onJsPrompt(view, url, message, defaultValue, result);
+            public void onKill(GeckoSession s) {
+                recoverSession(tab);
             }
         });
 
-        wv.setDownloadListener((url, userAgent, contentDisposition, mimetype, contentLength) ->
-                host.onDownloadRequested(url, userAgent, contentDisposition, mimetype));
+        session.setPermissionDelegate(new GeckoSession.PermissionDelegate() {
+            @Override
+            public GeckoResult<Integer> onContentPermissionRequest(GeckoSession s, ContentPermission perm) {
+                if (perm == null) return GeckoResult.fromValue(ContentPermission.VALUE_DENY);
+                if (perm.permission == PERMISSION_STORAGE_ACCESS
+                        || perm.permission == PERMISSION_AUTOPLAY_INAUDIBLE
+                        || perm.permission == PERMISSION_PERSISTENT_STORAGE
+                        || perm.permission == PERMISSION_LOCAL_NETWORK_ACCESS) {
+                    return GeckoResult.fromValue(ContentPermission.VALUE_ALLOW);
+                }
+                return GeckoResult.fromValue(ContentPermission.VALUE_DENY);
+            }
+
+            @Override
+            public void onAndroidPermissionsRequest(GeckoSession s, String[] permissions, Callback callback) {
+                if (callback != null) callback.reject();
+            }
+        });
+
+        session.setPromptDelegate(new DeckPromptDelegate());
+
+        WebExtension ext = sBuiltInExt;
+        if (ext != null) {
+            attachExtensionToTabOnUi(tab, ext);
+        }
+
+        if (openNow) {
+            session.open(ensureRuntimeOnUi());
+        }
 
         tabs.add(tab);
-        if (initialUrl != null && !initialUrl.isEmpty() && !"about:blank".equals(initialUrl)) {
-            tab.url = initialUrl;
-            tab.loading = true;
-            wv.loadUrl(initialUrl);
+        if (openNow && initialUrl != null && !initialUrl.isEmpty() && !"about:blank".equals(initialUrl)) {
+            loadUriWhenReadyOnUi(tab, initialUrl);
         }
         return tab;
     }
 
+    private void recoverSession(BrowserTab tab) {
+        if (destroyed || tab == null) return;
+        tab.failAllPending("Content-Prozess neu gestartet.");
+        ui.post(() -> {
+            if (destroyed || !tabs.contains(tab)) return;
+            try {
+                if (!tab.session.isOpen()) {
+                    tab.session.open(ensureRuntimeOnUi());
+                }
+                if (tab == activeTab() && geckoView != null) {
+                    geckoView.setSession(tab.session);
+                    tab.session.setActive(true);
+                }
+                if (isHttpUrl(tab.url)) {
+                    tab.loading = true;
+                    tab.session.loadUri(tab.url);
+                }
+            } catch (Throwable ignored) {}
+        });
+    }
+
+    private static String headerIgnoreCase(Map<String, String> headers, String name) {
+        if (headers == null || name == null) return "";
+        for (Map.Entry<String, String> e : headers.entrySet()) {
+            if (e.getKey() != null && e.getKey().equalsIgnoreCase(name)) {
+                return e.getValue() == null ? "" : e.getValue();
+            }
+        }
+        return "";
+    }
+
     private void switchToTabIndex(int idx) {
         if (idx < 0 || idx >= tabs.size()) return;
+        BrowserTab prev = activeTab();
+        BrowserTab next = tabs.get(idx);
         activeIdx = idx;
-        for (int i = 0; i < tabs.size(); i++) {
-            BrowserTab t = tabs.get(i);
-            t.webView.setVisibility(i == idx ? View.VISIBLE : View.INVISIBLE);
+
+        if (prev != null && prev != next) {
+            try { prev.session.setActive(false); } catch (Throwable ignored) {}
+            if (sRuntime != null) {
+                try { sRuntime.getWebExtensionController().setTabActive(prev.session, false); } catch (Throwable ignored) {}
+            }
         }
-        BrowserTab active = tabs.get(idx);
-        active.webView.bringToFront();
+
+        if (geckoView != null) {
+            if (geckoView.getSession() != next.session) {
+                geckoView.setSession(next.session);
+            }
+            geckoView.bringToFront();
+        }
+        try { next.session.setActive(true); } catch (Throwable ignored) {}
+        if (sRuntime != null) {
+            try { sRuntime.getWebExtensionController().setTabActive(next.session, true); } catch (Throwable ignored) {}
+        }
+
         emptyHint.bringToFront();
         fsExitPill.bringToFront();
-        if (isHttpUrl(active.url) && "about:blank".equals(active.webView.getUrl()) && !active.loading) {
-            // Lazy-load restored background tabs when first switched to
-            active.loading = true;
-            active.webView.loadUrl(active.url);
+
+        if (isHttpUrl(next.url) && !next.loadedOnce && !next.loading) {
+            loadUriWhenReadyOnUi(next, next.url);
         }
         updateUiToolbar();
         refreshTabOverlayRows();
@@ -824,57 +1102,193 @@ public final class NativeBrowserView extends FrameLayout {
     private void closeTabAtIndex(int idx, boolean ensureOne) {
         if (idx < 0 || idx >= tabs.size()) return;
         BrowserTab removed = tabs.remove(idx);
-        webContainer.removeView(removed.webView);
-        try {
-            removed.webView.stopLoading();
-            removed.webView.destroy();
-        } catch (Throwable ignored) {}
+        removed.failAllPending("Tab wurde geschlossen.");
+        if (geckoView != null && geckoView.getSession() == removed.session) {
+            try { geckoView.releaseSession(); } catch (Throwable ignored) {}
+        }
+        try { removed.session.close(); } catch (Throwable ignored) {}
+
         if (tabs.isEmpty()) {
             activeIdx = -1;
             if (ensureOne) createAndSwitchTab("about:blank");
         } else {
             int nextIdx = Math.min(activeIdx > idx ? activeIdx - 1 : activeIdx, tabs.size() - 1);
             if (nextIdx < 0) nextIdx = 0;
+            activeIdx = -1;
             switchToTabIndex(nextIdx);
         }
         scheduleSaveSession();
         emitStatus();
     }
 
-    private void configureWebView(WebView wv, String targetMode) {
-        wv.setBackgroundColor(cBg);
-        wv.setOverScrollMode(View.OVER_SCROLL_ALWAYS);
-        wv.setScrollBarStyle(View.SCROLLBARS_INSIDE_OVERLAY);
-        WebSettings s = wv.getSettings();
-        s.setJavaScriptEnabled(true);
-        s.setDomStorageEnabled(true);
-        s.setDatabaseEnabled(true);
-        s.setSupportMultipleWindows(true);
-        s.setJavaScriptCanOpenWindowsAutomatically(true);
-        s.setSupportZoom(true);
-        s.setBuiltInZoomControls(true);
-        s.setDisplayZoomControls(false);
-        s.setUseWideViewPort(true);
-        s.setLoadWithOverviewMode(true);
-        s.setMixedContentMode(WebSettings.MIXED_CONTENT_COMPATIBILITY_MODE);
-        s.setAllowFileAccess(false);
-        s.setAllowContentAccess(true);
-        s.setMediaPlaybackRequiresUserGesture(false);
-        s.setCacheMode(WebSettings.LOAD_DEFAULT);
-        s.setTextZoom(100);
-        s.setUserAgentString(buildCleanUserAgent(targetMode));
-        CookieManager.getInstance().setAcceptThirdPartyCookies(wv, true);
-    }
+    // --- PromptDelegate (Alert / Confirm / Prompt / Select / File / Popup) ---
 
-    private String buildCleanUserAgent(String targetMode) {
-        String def = WebSettings.getDefaultUserAgent(getContext());
-        if ("desktop".equals(targetMode)) {
-            Matcher m = Pattern.compile("Chrome/([0-9.]+)").matcher(def);
-            String chromeVer = m.find() ? m.group(1) : "131.0.0.0";
-            return "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/" + chromeVer + " Safari/537.36";
+    private final class DeckPromptDelegate implements GeckoSession.PromptDelegate {
+        private Activity readyActivity() {
+            if (!isBrowserVisible()) return null;
+            Activity act = host.activity();
+            return (act != null && !act.isFinishing() && !act.isDestroyed()) ? act : null;
         }
-        String ua = def.replaceAll(";\\s*wv\\b", "").replaceAll("\\bVersion/\\d+\\.\\d+\\s*", "");
-        return ua.replaceAll("\\s{2,}", " ").trim();
+
+        @Override
+        public GeckoResult<PromptResponse> onAlertPrompt(GeckoSession s, AlertPrompt prompt) {
+            Activity act = readyActivity();
+            if (act == null) return GeckoResult.fromValue(prompt.dismiss());
+            GeckoResult<PromptResponse> res = new GeckoResult<>();
+            new AlertDialog.Builder(act)
+                    .setTitle(prompt.title != null && !prompt.title.isEmpty() ? prompt.title : "Hinweis")
+                    .setMessage(prompt.message != null ? prompt.message : "")
+                    .setPositiveButton(android.R.string.ok, (d, w) -> res.complete(prompt.dismiss()))
+                    .setOnCancelListener(d -> res.complete(prompt.dismiss()))
+                    .show();
+            return res;
+        }
+
+        @Override
+        public GeckoResult<PromptResponse> onButtonPrompt(GeckoSession s, ButtonPrompt prompt) {
+            Activity act = readyActivity();
+            if (act == null) return GeckoResult.fromValue(prompt.dismiss());
+            GeckoResult<PromptResponse> res = new GeckoResult<>();
+            new AlertDialog.Builder(act)
+                    .setTitle(prompt.title != null && !prompt.title.isEmpty() ? prompt.title : "Bestätigen")
+                    .setMessage(prompt.message != null ? prompt.message : "")
+                    .setPositiveButton(android.R.string.ok, (d, w) -> res.complete(prompt.confirm(ButtonPrompt.Type.POSITIVE)))
+                    .setNegativeButton(android.R.string.cancel, (d, w) -> res.complete(prompt.confirm(ButtonPrompt.Type.NEGATIVE)))
+                    .setOnCancelListener(d -> res.complete(prompt.dismiss()))
+                    .show();
+            return res;
+        }
+
+        @Override
+        public GeckoResult<PromptResponse> onTextPrompt(GeckoSession s, TextPrompt prompt) {
+            Activity act = readyActivity();
+            if (act == null) return GeckoResult.fromValue(prompt.dismiss());
+            GeckoResult<PromptResponse> res = new GeckoResult<>();
+            EditText input = new EditText(act);
+            input.setText(prompt.defaultValue != null ? prompt.defaultValue : "");
+            int pad = dp(16);
+            FrameLayout box = new FrameLayout(act);
+            box.setPadding(pad, dp(8), pad, 0);
+            box.addView(input);
+            new AlertDialog.Builder(act)
+                    .setTitle(prompt.title != null && !prompt.title.isEmpty() ? prompt.title : "Eingabe")
+                    .setMessage(prompt.message != null ? prompt.message : "")
+                    .setView(box)
+                    .setPositiveButton(android.R.string.ok, (d, w) -> res.complete(prompt.confirm(input.getText().toString())))
+                    .setNegativeButton(android.R.string.cancel, (d, w) -> res.complete(prompt.dismiss()))
+                    .setOnCancelListener(d -> res.complete(prompt.dismiss()))
+                    .show();
+            return res;
+        }
+
+        @Override
+        public GeckoResult<PromptResponse> onBeforeUnloadPrompt(GeckoSession s, BeforeUnloadPrompt prompt) {
+            Activity act = readyActivity();
+            if (act == null) return GeckoResult.fromValue(prompt.confirm(AllowOrDeny.ALLOW));
+            GeckoResult<PromptResponse> res = new GeckoResult<>();
+            new AlertDialog.Builder(act)
+                    .setTitle(prompt.title != null && !prompt.title.isEmpty() ? prompt.title : "Seite verlassen?")
+                    .setPositiveButton(android.R.string.ok, (d, w) -> res.complete(prompt.confirm(AllowOrDeny.ALLOW)))
+                    .setNegativeButton(android.R.string.cancel, (d, w) -> res.complete(prompt.confirm(AllowOrDeny.DENY)))
+                    .setOnCancelListener(d -> res.complete(prompt.confirm(AllowOrDeny.DENY)))
+                    .show();
+            return res;
+        }
+
+        @Override
+        public GeckoResult<PromptResponse> onRepostConfirmPrompt(GeckoSession s, RepostConfirmPrompt prompt) {
+            Activity act = readyActivity();
+            if (act == null) return GeckoResult.fromValue(prompt.confirm(AllowOrDeny.DENY));
+            GeckoResult<PromptResponse> res = new GeckoResult<>();
+            new AlertDialog.Builder(act)
+                    .setTitle("Erneut senden?")
+                    .setPositiveButton(android.R.string.ok, (d, w) -> res.complete(prompt.confirm(AllowOrDeny.ALLOW)))
+                    .setNegativeButton(android.R.string.cancel, (d, w) -> res.complete(prompt.confirm(AllowOrDeny.DENY)))
+                    .setOnCancelListener(d -> res.complete(prompt.confirm(AllowOrDeny.DENY)))
+                    .show();
+            return res;
+        }
+
+        @Override
+        public GeckoResult<PromptResponse> onChoicePrompt(GeckoSession s, ChoicePrompt prompt) {
+            Activity act = readyActivity();
+            if (act == null || prompt.choices == null || prompt.choices.length == 0) {
+                return GeckoResult.fromValue(prompt.dismiss());
+            }
+            List<ChoicePrompt.Choice> flat = new ArrayList<>();
+            flattenChoices(prompt.choices, flat, "");
+            if (flat.isEmpty()) return GeckoResult.fromValue(prompt.dismiss());
+
+            String[] labels = new String[flat.size()];
+            boolean[] checked = new boolean[flat.size()];
+            int selectedIdx = -1;
+            for (int i = 0; i < flat.size(); i++) {
+                ChoicePrompt.Choice c = flat.get(i);
+                labels[i] = c.label != null ? c.label : c.id;
+                checked[i] = c.selected;
+                if (c.selected && selectedIdx < 0) selectedIdx = i;
+            }
+
+            GeckoResult<PromptResponse> res = new GeckoResult<>();
+            AlertDialog.Builder b = new AlertDialog.Builder(act);
+            if (prompt.title != null && !prompt.title.isEmpty()) b.setTitle(prompt.title);
+            if (prompt.type == ChoicePrompt.Type.MULTIPLE) {
+                b.setMultiChoiceItems(labels, checked, (d, which, isChecked) -> checked[which] = isChecked)
+                        .setPositiveButton(android.R.string.ok, (d, w) -> {
+                            List<String> ids = new ArrayList<>();
+                            for (int i = 0; i < flat.size(); i++) {
+                                if (checked[i]) ids.add(flat.get(i).id);
+                            }
+                            res.complete(prompt.confirm(ids.toArray(new String[0])));
+                        })
+                        .setNegativeButton(android.R.string.cancel, (d, w) -> res.complete(prompt.dismiss()));
+            } else {
+                b.setSingleChoiceItems(labels, selectedIdx, (d, which) -> {
+                    d.dismiss();
+                    res.complete(prompt.confirm(flat.get(which)));
+                });
+            }
+            b.setOnCancelListener(d -> res.complete(prompt.dismiss()));
+            b.show();
+            return res;
+        }
+
+        private void flattenChoices(ChoicePrompt.Choice[] src, List<ChoicePrompt.Choice> dst, String prefix) {
+            if (src == null) return;
+            for (ChoicePrompt.Choice c : src) {
+                if (c == null || c.separator) continue;
+                if (c.items != null && c.items.length > 0) {
+                    flattenChoices(c.items, dst, (c.label != null ? c.label + " — " : prefix));
+                } else if (!c.disabled) {
+                    dst.add(c);
+                }
+            }
+        }
+
+        @Override
+        public GeckoResult<PromptResponse> onFilePrompt(GeckoSession s, FilePrompt prompt) {
+            GeckoResult<PromptResponse> res = new GeckoResult<>();
+            host.onRequestFileChooser(uris -> {
+                try {
+                    if (uris == null || uris.length == 0) {
+                        res.complete(prompt.dismiss());
+                    } else if (prompt.type == FilePrompt.Type.SINGLE) {
+                        res.complete(prompt.confirm(getContext(), uris[0]));
+                    } else {
+                        res.complete(prompt.confirm(getContext(), uris));
+                    }
+                } catch (Throwable t) {
+                    res.complete(prompt.dismiss());
+                }
+            });
+            return res;
+        }
+
+        @Override
+        public GeckoResult<PromptResponse> onPopupPrompt(GeckoSession s, PopupPrompt prompt) {
+            // Allow OAuth/SSO popups (Google Sign-In, etc.)
+            return GeckoResult.fromValue(prompt.confirm(AllowOrDeny.ALLOW));
+        }
     }
 
     // --- UI Actions ---
@@ -888,29 +1302,30 @@ public final class NativeBrowserView extends FrameLayout {
         BrowserTab t = activeTab();
         if (t == null) t = createAndSwitchTab("about:blank");
         t.url = url;
-        t.loading = true;
-        t.webView.loadUrl(url);
+        t.loading = !"about:blank".equals(url);
+        t.loadedOnce = true;
+        t.session.loadUri(url);
         updateUiToolbar();
     }
 
     private void onUiBack() {
         host.onHaptic();
         BrowserTab t = activeTab();
-        if (t != null && t.webView.canGoBack()) t.webView.goBack();
+        if (t != null && t.canGoBack) t.session.goBack();
     }
 
     private void onUiForward() {
         host.onHaptic();
         BrowserTab t = activeTab();
-        if (t != null && t.webView.canGoForward()) t.webView.goForward();
+        if (t != null && t.canGoForward) t.session.goForward();
     }
 
     private void onUiReloadStop() {
         host.onHaptic();
         BrowserTab t = activeTab();
         if (t == null) return;
-        if (t.loading) t.webView.stopLoading();
-        else if (isHttpUrl(t.url)) t.webView.reload();
+        if (t.loading) t.session.stop();
+        else if (isHttpUrl(t.url)) t.session.reload();
     }
 
     private void toggleModeFromUi() {
@@ -918,15 +1333,19 @@ public final class NativeBrowserView extends FrameLayout {
         String next = "desktop".equals(this.mode) ? "mobile" : "desktop";
         applyModeOnUi(next);
         BrowserTab t = activeTab();
-        if (t != null && isHttpUrl(t.url)) t.webView.reload();
+        if (t != null && isHttpUrl(t.url)) t.session.reload();
         emitStatus();
     }
 
     private void applyModeOnUi(String nextMode) {
         this.mode = "desktop".equals(nextMode) ? "desktop" : "mobile";
-        String ua = buildCleanUserAgent(this.mode);
+        boolean desk = "desktop".equals(this.mode);
+        int uaMode = desk ? GeckoSessionSettings.USER_AGENT_MODE_DESKTOP : GeckoSessionSettings.USER_AGENT_MODE_MOBILE;
+        int vpMode = desk ? GeckoSessionSettings.VIEWPORT_MODE_DESKTOP : GeckoSessionSettings.VIEWPORT_MODE_MOBILE;
         for (BrowserTab tab : tabs) {
-            tab.webView.getSettings().setUserAgentString(ua);
+            GeckoSessionSettings st = tab.session.getSettings();
+            st.setUserAgentMode(uaMode);
+            st.setViewportMode(vpMode);
         }
         updateUiToolbar();
         scheduleSaveSession();
@@ -1012,8 +1431,8 @@ public final class NativeBrowserView extends FrameLayout {
             BrowserTab t = activeTab();
             boolean hasPage = t != null && isHttpUrl(t.url);
             emptyHint.setVisibility(hasPage ? View.GONE : View.VISIBLE);
-            btnBack.setAlpha((t != null && t.webView.canGoBack()) ? 1.0f : 0.35f);
-            btnFwd.setAlpha((t != null && t.webView.canGoForward()) ? 1.0f : 0.35f);
+            btnBack.setAlpha((t != null && t.canGoBack) ? 1.0f : 0.35f);
+            btnFwd.setAlpha((t != null && t.canGoForward) ? 1.0f : 0.35f);
             btnReload.setText((t != null && t.loading) ? "✕" : "↻");
             btnTabs.setText(String.valueOf(Math.max(1, tabs.size())));
             btnMode.setText("desktop".equals(this.mode) ? "🖥" : "📱");
@@ -1225,6 +1644,7 @@ public final class NativeBrowserView extends FrameLayout {
             }
             int gen = abortGen.get();
             ensureInitializedSync();
+            awaitExtensionReady(gen);
             agentBusy = true;
             activeOp = opName;
             updateUiBanner();
@@ -1254,7 +1674,7 @@ public final class NativeBrowserView extends FrameLayout {
             int wDp = Math.max(360, Math.round(webContainer.getWidth() / getResources().getDisplayMetrics().density));
             int hDp = Math.max(600, Math.round(webContainer.getHeight() / getResources().getDisplayMetrics().density));
             o.put("running", !destroyed);
-            o.put("backend", "native-webview");
+            o.put("backend", "geckoview");
             o.put("nativeConnected", true);
             o.put("mode", mode);
             JSONObject vp = new JSONObject();
@@ -1310,9 +1730,12 @@ public final class NativeBrowserView extends FrameLayout {
             final BrowserTab tab = t;
             final int startSeq = tab.loadSeq;
             runOnUiSync(() -> {
+                WebExtension ext = sBuiltInExt;
+                if (ext != null) attachExtensionToTabOnUi(tab, ext);
                 tab.url = normalized;
                 tab.loading = !"about:blank".equals(normalized);
-                tab.webView.loadUrl(normalized);
+                tab.loadedOnce = true;
+                tab.session.loadUri(normalized);
                 updateUiToolbar();
             });
             if (!"about:blank".equals(normalized)) {
@@ -1322,8 +1745,8 @@ public final class NativeBrowserView extends FrameLayout {
                     if (tab.loadSeq > startSeq && !tab.loading) {
                         break;
                     }
-                    if ("dom".equals(wait) && tab.url != null && !tab.loading) {
-                        Object rs = evalJsonQuiet(tab, "document.readyState", 1500L);
+                    if ("dom".equals(wait) && tab.port != null) {
+                        Object rs = callBridgeQuiet(tab, "readyState", null, 1500L, gen);
                         if ("interactive".equals(rs) || "complete".equals(rs)) break;
                     }
                     abortableSleep(150L, gen);
@@ -1348,7 +1771,18 @@ public final class NativeBrowserView extends FrameLayout {
         return runSerialized("snapshot", gen -> {
             assertAgentAllowed(gen);
             BrowserTab tab = requireActiveTab();
-            JSONObject data = evalJsonObj(tab, buildSnapshotScript(maxEl, maxTxt, includeAll), 12000L);
+            JSONObject data;
+            if ("about:blank".equals(tab.url) && tab.port == null) {
+                data = buildEmptyBlankSnapshot();
+            } else {
+                JSONObject params = new JSONObject();
+                try {
+                    params.put("maxElements", maxEl);
+                    params.put("maxText", maxTxt);
+                    params.put("includeAll", includeAll);
+                } catch (Exception ignored) {}
+                data = callBridgeObj(tab, "snapshot", params, 12000L, gen);
+            }
             assertAgentAllowed(gen);
             try {
                 if (data.has("url")) tab.url = data.optString("url", tab.url);
@@ -1365,6 +1799,22 @@ public final class NativeBrowserView extends FrameLayout {
         });
     }
 
+    private static JSONObject buildEmptyBlankSnapshot() {
+        JSONObject o = new JSONObject();
+        try {
+            o.put("url", "about:blank");
+            o.put("title", "");
+            JSONObject scroll = new JSONObject();
+            scroll.put("x", 0).put("y", 0).put("width", 0).put("height", 0).put("innerWidth", 400).put("innerHeight", 700);
+            o.put("scroll", scroll);
+            o.put("captchaHint", false);
+            o.put("totalFound", 0);
+            o.put("elements", new JSONArray());
+            o.put("text", "");
+        } catch (Exception ignored) {}
+        return o;
+    }
+
     JSONObject cmdClick(String target, Double xCoord, Double yCoord, boolean dbl) throws ApiError {
         return runSerialized("click", gen -> {
             assertAgentAllowed(gen);
@@ -1376,7 +1826,9 @@ public final class NativeBrowserView extends FrameLayout {
             String labelText = "";
 
             if (target != null && !target.trim().isEmpty()) {
-                JSONObject info = evalJsonObj(tab, buildTargetInspectScript(target.trim()), 4000L);
+                JSONObject p = new JSONObject();
+                try { p.put("target", target.trim()); } catch (Exception ignored) {}
+                JSONObject info = callBridgeObj(tab, "inspectTarget", p, 4000L, gen);
                 if (!info.optBoolean("ok", false)) {
                     throw new ApiError(404, "TARGET_NOT_FOUND", info.optString("reason", "Element nicht gefunden."));
                 }
@@ -1384,7 +1836,7 @@ public final class NativeBrowserView extends FrameLayout {
                     throw new ApiError(409, "ELEMENT_DISABLED", "Ziel-Element ist deaktiviert.");
                 }
                 abortableSleep(80L, gen);
-                JSONObject refreshed = evalJsonObj(tab, buildTargetInspectScript(target.trim()), 4000L);
+                JSONObject refreshed = callBridgeObj(tab, "inspectTarget", p, 4000L, gen);
                 if (!refreshed.optBoolean("ok", false)) {
                     throw new ApiError(404, "TARGET_NOT_FOUND", refreshed.optString("reason", "Element nicht gefunden."));
                 }
@@ -1396,7 +1848,9 @@ public final class NativeBrowserView extends FrameLayout {
             } else if (xCoord != null && yCoord != null) {
                 clickX = (int) Math.round(xCoord);
                 clickY = (int) Math.round(yCoord);
-                JSONObject ptInfo = evalJsonObj(tab, buildPointInspectScript(clickX, clickY), 3000L);
+                JSONObject p = new JSONObject();
+                try { p.put("x", clickX).put("y", clickY); } catch (Exception ignored) {}
+                JSONObject ptInfo = callBridgeObj(tab, "inspectPoint", p, 3000L, gen);
                 labelText = ptInfo.optString("labelText", "");
                 innerW = ptInfo.optInt("innerWidth", 0);
                 innerH = ptInfo.optInt("innerHeight", 0);
@@ -1407,17 +1861,25 @@ public final class NativeBrowserView extends FrameLayout {
             checkCheckoutBlocked(labelText);
             assertAgentAllowed(gen);
 
-            boolean canNativeTouch = isBrowserVisible() && tab.webView.getWidth() > 0 && tab.webView.getHeight() > 0;
+            GeckoView gv = geckoView;
+            boolean canNativeTouch = isBrowserVisible() && gv != null && gv.getWidth() > 0 && gv.getHeight() > 0;
             if (canNativeTouch) {
-                float viewX = mapCssToViewX(tab.webView, clickX, innerW);
-                float viewY = mapCssToViewY(tab.webView, clickY, innerH);
-                dispatchTapOnUi(tab.webView, viewX, viewY);
+                float viewX = mapCssToViewX(gv, clickX, innerW);
+                float viewY = mapCssToViewY(gv, clickY, innerH);
+                dispatchTapOnUi(gv, viewX, viewY);
                 if (dbl) {
                     abortableSleep(70L, gen);
-                    dispatchTapOnUi(tab.webView, viewX, viewY);
+                    dispatchTapOnUi(gv, viewX, viewY);
                 }
             } else {
-                JSONObject res = evalJsonObj(tab, buildDomClickScript(target, clickX, clickY, dbl), 4000L);
+                JSONObject p = new JSONObject();
+                try {
+                    p.put("target", target == null ? "" : target);
+                    p.put("x", clickX);
+                    p.put("y", clickY);
+                    p.put("dbl", dbl);
+                } catch (Exception ignored) {}
+                JSONObject res = callBridgeObj(tab, "domClick", p, 4000L, gen);
                 if (!res.optBoolean("ok", false)) {
                     throw new ApiError(404, "TARGET_NOT_FOUND", res.optString("reason", "Klick fehlgeschlagen."));
                 }
@@ -1425,7 +1887,7 @@ public final class NativeBrowserView extends FrameLayout {
 
             abortableSleep(280L, gen);
             assertAgentAllowed(gen);
-            refreshTabMeta(tab);
+            refreshTabMeta(tab, gen);
             JSONObject out = new JSONObject();
             try {
                 out.put("ok", true);
@@ -1444,16 +1906,25 @@ public final class NativeBrowserView extends FrameLayout {
             assertAgentAllowed(gen);
             BrowserTab tab = requireActiveTab();
             if (submit) {
-                JSONObject submitInfo = evalJsonObj(tab, buildInspectFormSubmitScript(target), 3000L);
+                JSONObject sp = new JSONObject();
+                try { sp.put("target", target == null ? "" : target); } catch (Exception ignored) {}
+                JSONObject submitInfo = callBridgeObj(tab, "inspectFormSubmit", sp, 3000L, gen);
                 checkCheckoutBlocked(submitInfo.optString("submitLabel", ""));
             }
-            JSONObject res = evalJsonObj(tab, buildTypeScript(target, text == null ? "" : text, clear, submit), 5000L);
+            JSONObject p = new JSONObject();
+            try {
+                p.put("target", target == null ? "" : target);
+                p.put("text", text == null ? "" : text);
+                p.put("clear", clear);
+                p.put("submit", submit);
+            } catch (Exception ignored) {}
+            JSONObject res = callBridgeObj(tab, "type", p, 5000L, gen);
             if (!res.optBoolean("ok", false)) {
                 throw new ApiError(404, "TARGET_NOT_FOUND", res.optString("reason", "Eingabefeld nicht gefunden."));
             }
             abortableSleep(submit ? 300L : 120L, gen);
             assertAgentAllowed(gen);
-            refreshTabMeta(tab);
+            refreshTabMeta(tab, gen);
             JSONObject out = new JSONObject();
             try {
                 out.put("ok", true);
@@ -1471,12 +1942,17 @@ public final class NativeBrowserView extends FrameLayout {
         return runSerialized("select", gen -> {
             assertAgentAllowed(gen);
             BrowserTab tab = requireActiveTab();
-            JSONObject res = evalJsonObj(tab, buildSelectScript(target.trim(), valueOrLabel == null ? "" : valueOrLabel), 4000L);
+            JSONObject p = new JSONObject();
+            try {
+                p.put("target", target.trim());
+                p.put("value", valueOrLabel == null ? "" : valueOrLabel);
+            } catch (Exception ignored) {}
+            JSONObject res = callBridgeObj(tab, "select", p, 4000L, gen);
             if (!res.optBoolean("ok", false)) {
                 throw new ApiError(404, "SELECT_FAILED", res.optString("reason", "Auswahl fehlgeschlagen."));
             }
             abortableSleep(150L, gen);
-            refreshTabMeta(tab);
+            refreshTabMeta(tab, gen);
             return res;
         });
     }
@@ -1490,22 +1966,27 @@ public final class NativeBrowserView extends FrameLayout {
             assertAgentAllowed(gen);
             BrowserTab tab = requireActiveTab();
             if ("enter".equalsIgnoreCase(k) || "return".equalsIgnoreCase(k)) {
-                JSONObject submitInfo = evalJsonObj(tab, buildInspectActiveSubmitScript(), 2000L);
+                JSONObject sp = new JSONObject();
+                try { sp.put("target", ""); } catch (Exception ignored) {}
+                JSONObject submitInfo = callBridgeObj(tab, "inspectFormSubmit", sp, 2000L, gen);
                 checkCheckoutBlocked(submitInfo.optString("submitLabel", ""));
             }
             Integer code = mapAndroidKeyCode(k);
-            if (isBrowserVisible() && code != null) {
+            GeckoView gv = geckoView;
+            if (isBrowserVisible() && gv != null && code != null) {
                 runOnUiSync(() -> {
-                    tab.webView.requestFocus();
+                    gv.requestFocus();
                     long now = SystemClock.uptimeMillis();
-                    tab.webView.dispatchKeyEvent(new KeyEvent(now, now, KeyEvent.ACTION_DOWN, code, 0));
-                    tab.webView.dispatchKeyEvent(new KeyEvent(now, now + 15L, KeyEvent.ACTION_UP, code, 0));
+                    gv.dispatchKeyEvent(new KeyEvent(now, now, KeyEvent.ACTION_DOWN, code, 0));
+                    gv.dispatchKeyEvent(new KeyEvent(now, now + 15L, KeyEvent.ACTION_UP, code, 0));
                 });
             } else {
-                evalJsonQuiet(tab, buildDomKeyScript(k), 3000L);
+                JSONObject p = new JSONObject();
+                try { p.put("key", k); } catch (Exception ignored) {}
+                callBridgeQuiet(tab, "domKey", p, 3000L, gen);
             }
             abortableSleep(140L, gen);
-            refreshTabMeta(tab);
+            refreshTabMeta(tab, gen);
             JSONObject out = new JSONObject();
             try {
                 out.put("ok", true);
@@ -1523,12 +2004,14 @@ public final class NativeBrowserView extends FrameLayout {
             String dir = (directionOrPx == null || directionOrPx.trim().isEmpty())
                     ? "down"
                     : directionOrPx.trim().toLowerCase(Locale.ROOT);
-            JSONObject res = evalJsonObj(tab, buildScrollScript(dir), 4000L);
+            JSONObject p = new JSONObject();
+            try { p.put("dir", dir); } catch (Exception ignored) {}
+            JSONObject res = callBridgeObj(tab, "scroll", p, 4000L, gen);
             if (!res.optBoolean("ok", false)) {
                 throw new ApiError(400, "INVALID_SCROLL", res.optString("reason", "Ungültiger Scrollwert."));
             }
             abortableSleep(120L, gen);
-            refreshTabMeta(tab);
+            refreshTabMeta(tab, gen);
             JSONObject out = new JSONObject();
             try {
                 out.put("ok", true);
@@ -1561,10 +2044,15 @@ public final class NativeBrowserView extends FrameLayout {
         return runSerialized("wait-for", gen -> {
             BrowserTab tab = requireActiveTab();
             long deadline = SystemClock.uptimeMillis() + limit;
+            JSONObject p = new JSONObject();
+            try { p.put("query", q); } catch (Exception ignored) {}
             while (true) {
                 assertAgentAllowed(gen);
-                JSONObject hit = evalJsonObj(tab, buildWaitForScript(q), 2500L);
-                if (hit.optBoolean("found", false)) {
+                JSONObject hit = null;
+                try {
+                    hit = callBridgeObj(tab, "waitFor", p, 2500L, gen);
+                } catch (ApiError ignored) {}
+                if (hit != null && hit.optBoolean("found", false)) {
                     JSONObject out = new JSONObject();
                     try {
                         out.put("ok", true);
@@ -1592,20 +2080,20 @@ public final class NativeBrowserView extends FrameLayout {
             boolean[] moved = {true};
             runOnUiSync(() -> {
                 if ("back".equals(act)) {
-                    if (tab.webView.canGoBack()) tab.webView.goBack();
+                    if (tab.canGoBack) tab.session.goBack();
                     else moved[0] = false;
                 } else if ("forward".equals(act)) {
-                    if (tab.webView.canGoForward()) tab.webView.goForward();
+                    if (tab.canGoForward) tab.session.goForward();
                     else moved[0] = false;
                 } else {
                     tab.loading = true;
-                    tab.webView.reload();
+                    tab.session.reload();
                 }
                 updateUiToolbar();
             });
             if (moved[0]) {
                 abortableSleep(450L, gen);
-                refreshTabMeta(tab);
+                refreshTabMeta(tab, gen);
             }
             JSONObject out = new JSONObject();
             try {
@@ -1629,7 +2117,7 @@ public final class NativeBrowserView extends FrameLayout {
             runOnUiSync(() -> {
                 applyModeOnUi(newMode);
                 BrowserTab t = activeTab();
-                if (t != null && isHttpUrl(t.url)) t.webView.reload();
+                if (t != null && isHttpUrl(t.url)) t.session.reload();
             });
             abortableSleep(350L, gen);
             JSONObject out = new JSONObject();
@@ -1677,7 +2165,7 @@ public final class NativeBrowserView extends FrameLayout {
             runOnUiSync(() -> created[0] = createAndSwitchTab(url));
             if (!"about:blank".equals(url)) {
                 abortableSleep(500L, gen);
-                refreshTabMeta(created[0]);
+                refreshTabMeta(created[0], gen);
             }
             JSONObject out = new JSONObject();
             try {
@@ -1731,8 +2219,8 @@ public final class NativeBrowserView extends FrameLayout {
         String fmt = "png".equalsIgnoreCase(format) ? "png" : "jpeg";
         return runSerialized("screenshot", gen -> {
             assertAgentAllowed(gen);
-            BrowserTab tab = requireActiveTab();
-            Bitmap bmp = captureWebViewBitmap(tab.webView, fullPage);
+            requireActiveTab();
+            Bitmap bmp = captureGeckoBitmap(fullPage, gen);
             if (bmp == null) throw new ApiError(500, "SCREENSHOT_FAILED", "Screenshot konnte nicht erstellt werden.");
             ByteArrayOutputStream baos = new ByteArrayOutputStream();
             try {
@@ -1757,7 +2245,9 @@ public final class NativeBrowserView extends FrameLayout {
         return runSerialized("eval", gen -> {
             assertAgentAllowed(gen);
             BrowserTab tab = requireActiveTab();
-            Object val = evalJsonRaw(tab, expr, 12000L);
+            JSONObject p = new JSONObject();
+            try { p.put("expr", expr); } catch (Exception ignored) {}
+            Object val = callBridgeRaw(tab, "eval", p, 12000L, gen);
             JSONObject out = new JSONObject();
             try {
                 out.put("ok", true);
@@ -1829,6 +2319,103 @@ public final class NativeBrowserView extends FrameLayout {
         });
     }
 
+    // --- Bridge RPC Helpers ---
+
+    private WebExtension.Port waitForPort(BrowserTab tab, long timeoutMs, int gen) throws ApiError {
+        long deadline = SystemClock.uptimeMillis() + Math.min(timeoutMs, 8000L);
+        synchronized (tab.portLock) {
+            while (tab.port == null) {
+                assertAgentAllowed(gen);
+                long rem = deadline - SystemClock.uptimeMillis();
+                if (rem <= 0) {
+                    throw new ApiError(504, "BRIDGE_UNAVAILABLE",
+                            "GeckoView-Seitenbrücke noch nicht bereit (URL: " + tab.url + "). Bitte kurz warten oder neu laden.");
+                }
+                try {
+                    tab.portLock.wait(Math.min(rem, 200L));
+                } catch (InterruptedException e) {
+                    throw new ApiError(409, "ABORTED_BY_USER", "Steuerung unterbrochen.");
+                }
+            }
+            return tab.port;
+        }
+    }
+
+    private Object callBridgeRaw(BrowserTab tab, String op, JSONObject params, long timeoutMs, int gen) throws ApiError {
+        if (destroyed) throw new ApiError(503, "NATIVE_BROWSER_OFFLINE", "Browser beendet.");
+        WebExtension.Port port = waitForPort(tab, timeoutMs, gen);
+        int reqId = rpcSeq.incrementAndGet();
+        JSONObject msg = new JSONObject();
+        try {
+            if (params != null) {
+                JSONArray names = params.names();
+                if (names != null) {
+                    for (int i = 0; i < names.length(); i++) {
+                        String k = names.getString(i);
+                        msg.put(k, params.get(k));
+                    }
+                }
+            }
+            msg.put("id", reqId);
+            msg.put("op", op);
+        } catch (Exception e) {
+            throw new ApiError(500, "BRIDGE_ENCODE_ERROR", e.getMessage());
+        }
+
+        CompletableFuture<JSONObject> fut = new CompletableFuture<>();
+        tab.pendingRpc.put(reqId, fut);
+        ui.post(() -> {
+            try {
+                port.postMessage(msg);
+            } catch (Throwable t) {
+                tab.pendingRpc.remove(reqId);
+                fut.completeExceptionally(t);
+            }
+        });
+
+        long deadline = SystemClock.uptimeMillis() + timeoutMs;
+        JSONObject reply;
+        while (true) {
+            assertAgentAllowed(gen);
+            long rem = deadline - SystemClock.uptimeMillis();
+            if (rem <= 0) {
+                tab.pendingRpc.remove(reqId);
+                throw new ApiError(504, "EVAL_TIMEOUT", "Zeitüberschreitung bei Browser-Bridge (" + op + ").");
+            }
+            try {
+                reply = fut.get(Math.min(rem, 150L), TimeUnit.MILLISECONDS);
+                break;
+            } catch (TimeoutException ignored) {
+            } catch (Exception e) {
+                tab.pendingRpc.remove(reqId);
+                Throwable cause = e.getCause() != null ? e.getCause() : e;
+                throw new ApiError(500, "EVAL_ERROR", String.valueOf(cause.getMessage()));
+            }
+        }
+        if (reply == null) {
+            throw new ApiError(500, "EVAL_ERROR", "Leere Antwort von GeckoView-Bridge.");
+        }
+        if (!reply.optBoolean("ok", false)) {
+            throw new ApiError(500, "JS_ERROR", reply.optString("error", "JS-Fehler"));
+        }
+        Object val = reply.opt("value");
+        return val == JSONObject.NULL ? null : val;
+    }
+
+    private JSONObject callBridgeObj(BrowserTab tab, String op, JSONObject params, long timeoutMs, int gen) throws ApiError {
+        Object val = callBridgeRaw(tab, op, params, timeoutMs, gen);
+        if (val instanceof JSONObject) return (JSONObject) val;
+        return new JSONObject();
+    }
+
+    private Object callBridgeQuiet(BrowserTab tab, String op, JSONObject params, long timeoutMs, int gen) {
+        try {
+            return callBridgeRaw(tab, op, params, timeoutMs, gen);
+        } catch (Exception e) {
+            return null;
+        }
+    }
+
     // --- Helpers ---
 
     private BrowserTab requireActiveTab() throws ApiError {
@@ -1855,16 +2442,17 @@ public final class NativeBrowserView extends FrameLayout {
         }
     }
 
-    private void refreshTabMeta(BrowserTab tab) {
-        runOnUiSync(() -> {
-            String u = tab.webView.getUrl();
-            String tt = tab.webView.getTitle();
-            if (u != null && !u.isEmpty()) tab.url = u;
-            if (tt != null) tab.title = tt;
-            tab.canGoBack = tab.webView.canGoBack();
-            tab.canGoForward = tab.webView.canGoForward();
+    private void refreshTabMeta(BrowserTab tab, int gen) {
+        if (tab == null || tab.port == null) return;
+        Object val = callBridgeQuiet(tab, "meta", null, 1500L, gen);
+        if (val instanceof JSONObject) {
+            JSONObject m = (JSONObject) val;
+            String u = m.optString("url", "");
+            String tt = m.optString("title", "");
+            if (!u.isEmpty()) tab.url = u;
+            if (!tt.isEmpty()) tab.title = tt;
             if (tab == activeTab()) updateUiToolbar();
-        });
+        }
     }
 
     private void runOnUiSync(Runnable task) {
@@ -1886,147 +2474,68 @@ public final class NativeBrowserView extends FrameLayout {
         } catch (Exception ignored) {}
     }
 
-    private Object evalJsonRaw(BrowserTab tab, String jsExpr, long timeoutMs) throws ApiError {
-        if (destroyed) throw new ApiError(503, "NATIVE_BROWSER_OFFLINE", "Browser beendet.");
-        String wrapped = "JSON.stringify((function(){try{var __r=(" + jsExpr
-                + ");return {__ok:true,value:(__r===undefined?null:__r)};}catch(e){return {__ok:false,error:String(e&&e.message||e)};}})())";
-        CompletableFuture<String> fut = new CompletableFuture<>();
-        ui.post(() -> {
-            try {
-                tab.webView.evaluateJavascript(wrapped, fut::complete);
-            } catch (Throwable t) {
-                fut.completeExceptionally(t);
-            }
-        });
-        String raw;
-        try {
-            raw = fut.get(timeoutMs, TimeUnit.MILLISECONDS);
-        } catch (Exception e) {
-            throw new ApiError(504, "EVAL_TIMEOUT", "JavaScript-Auswertung fehlgeschlagen: " + e.getMessage());
-        }
-        if (raw == null || "null".equals(raw)) {
-            throw new ApiError(500, "EVAL_ERROR", "Leere Antwort von WebView.evaluateJavascript.");
-        }
-        try {
-            Object first = new JSONTokener(raw).nextValue();
-            JSONObject wrapper = (first instanceof JSONObject)
-                    ? (JSONObject) first
-                    : new JSONObject(first instanceof String ? (String) first : raw);
-            if (!wrapper.optBoolean("__ok", false)) {
-                throw new ApiError(500, "JS_ERROR", wrapper.optString("error", "JS-Fehler"));
-            }
-            Object val = wrapper.opt("value");
-            return val == JSONObject.NULL ? null : val;
-        } catch (ApiError ae) {
-            throw ae;
-        } catch (Exception e) {
-            throw new ApiError(500, "EVAL_PARSE_ERROR", "Ungültige JSON-Antwort: " + e.getMessage());
-        }
+    private float mapCssToViewX(View v, int cssX, int innerW) {
+        float scale = innerW > 0 ? ((float) v.getWidth() / (float) innerW) : getResources().getDisplayMetrics().density;
+        return Math.max(1f, Math.min(v.getWidth() - 2f, cssX * scale));
     }
 
-    private JSONObject evalJsonObj(BrowserTab tab, String jsExpr, long timeoutMs) throws ApiError {
-        Object val = evalJsonRaw(tab, jsExpr, timeoutMs);
-        if (val instanceof JSONObject) return (JSONObject) val;
-        return new JSONObject();
+    private float mapCssToViewY(View v, int cssY, int innerH) {
+        float scale = innerH > 0 ? ((float) v.getHeight() / (float) innerH) : getResources().getDisplayMetrics().density;
+        return Math.max(1f, Math.min(v.getHeight() - 2f, cssY * scale));
     }
 
-    private Object evalJsonQuiet(BrowserTab tab, String jsExpr, long timeoutMs) {
-        try {
-            return evalJsonRaw(tab, jsExpr, timeoutMs);
-        } catch (Exception e) {
-            return null;
-        }
-    }
-
-    private float mapCssToViewX(WebView wv, int cssX, int innerW) {
-        float scale = innerW > 0 ? ((float) wv.getWidth() / (float) innerW) : getResources().getDisplayMetrics().density;
-        return Math.max(1f, Math.min(wv.getWidth() - 2f, cssX * scale));
-    }
-
-    private float mapCssToViewY(WebView wv, int cssY, int innerH) {
-        float scale = innerH > 0 ? ((float) wv.getHeight() / (float) innerH) : getResources().getDisplayMetrics().density;
-        return Math.max(1f, Math.min(wv.getHeight() - 2f, cssY * scale));
-    }
-
-    private void dispatchTapOnUi(WebView wv, float vx, float vy) {
+    private void dispatchTapOnUi(View targetView, float vx, float vy) {
         runOnUiSync(() -> {
             long down = SystemClock.uptimeMillis();
             MotionEvent evDown = MotionEvent.obtain(down, down, MotionEvent.ACTION_DOWN, vx, vy, 0);
-            wv.dispatchTouchEvent(evDown);
+            targetView.dispatchTouchEvent(evDown);
             evDown.recycle();
         });
         try { Thread.sleep(35L); } catch (InterruptedException ignored) {}
         runOnUiSync(() -> {
             long now = SystemClock.uptimeMillis();
             MotionEvent evUp = MotionEvent.obtain(now - 35L, now, MotionEvent.ACTION_UP, vx, vy, 0);
-            wv.dispatchTouchEvent(evUp);
+            targetView.dispatchTouchEvent(evUp);
             evUp.recycle();
         });
     }
 
-    private Bitmap captureWebViewBitmap(WebView wv, boolean fullPage) {
-        int[] dims = new int[4]; // width, height, scrollX, scrollY
-        runOnUiSync(() -> {
-            dims[0] = Math.max(360, wv.getWidth());
-            dims[1] = Math.max(400, wv.getHeight());
-            dims[2] = wv.getScrollX();
-            dims[3] = wv.getScrollY();
-        });
-        int vw = dims[0];
-        int vh = dims[1];
+    private Bitmap captureGeckoBitmap(boolean fullPage, int gen) throws ApiError {
+        GeckoView gv = geckoView;
+        if (gv == null) return null;
+        Bitmap bmp = captureSingleGeckoResult(gv, fullPage, gen);
+        if (bmp == null && fullPage) {
+            bmp = captureSingleGeckoResult(gv, false, gen);
+        }
+        return scaleDownIfHuge(bmp, 1080);
+    }
 
-        if (!fullPage && isBrowserVisible() && MainActivity.isForeground()) {
-            Activity act = host.activity();
-            Window win = act != null ? act.getWindow() : null;
-            if (win != null) {
-                int[] loc = new int[2];
-                runOnUiSync(() -> wv.getLocationInWindow(loc));
-                if (vw > 0 && vh > 0) {
-                    Bitmap bmp = Bitmap.createBitmap(vw, vh, Bitmap.Config.ARGB_8888);
-                    CompletableFuture<Integer> copyRes = new CompletableFuture<>();
-                    Rect rect = new Rect(loc[0], loc[1], loc[0] + vw, loc[1] + vh);
-                    try {
-                        PixelCopy.request(win, rect, bmp, copyRes::complete, ui);
-                        if (copyRes.get(2500L, TimeUnit.MILLISECONDS) == PixelCopy.SUCCESS) {
-                            return scaleDownIfHuge(bmp, 1080);
-                        }
-                    } catch (Throwable ignored) {}
-                    bmp.recycle();
+    private Bitmap captureSingleGeckoResult(GeckoView gv, boolean fullPage, int gen) throws ApiError {
+        CompletableFuture<Bitmap> fut = new CompletableFuture<>();
+        ui.post(() -> {
+            try {
+                GeckoResult<Bitmap> gr = fullPage ? gv.captureFullPage() : gv.capturePixels();
+                if (gr == null) {
+                    fut.complete(null);
+                    return;
                 }
+                gr.accept(fut::complete, err -> fut.complete(null));
+            } catch (Throwable t) {
+                fut.complete(null);
+            }
+        });
+        long deadline = SystemClock.uptimeMillis() + 12000L;
+        while (true) {
+            assertAgentAllowed(gen);
+            long rem = deadline - SystemClock.uptimeMillis();
+            if (rem <= 0) return null;
+            try {
+                return fut.get(Math.min(rem, 150L), TimeUnit.MILLISECONDS);
+            } catch (TimeoutException ignored) {
+            } catch (Exception e) {
+                return null;
             }
         }
-
-        if (!fullPage) {
-            Bitmap bmp = Bitmap.createBitmap(vw, vh, Bitmap.Config.ARGB_8888);
-            runOnUiSync(() -> {
-                Canvas canvas = new Canvas(bmp);
-                canvas.translate(-wv.getScrollX(), -wv.getScrollY());
-                wv.draw(canvas);
-            });
-            return scaleDownIfHuge(bmp, 1080);
-        }
-
-        // Scroll-stitch up to 3600px total height without needing global slowWholeDocumentDraw
-        int[] totalH = new int[1];
-        runOnUiSync(() -> totalH[0] = Math.max(vh, Math.min(3600, Math.round(wv.getContentHeight() * wv.getScale()))));
-        int capH = totalH[0];
-        Bitmap full = Bitmap.createBitmap(vw, capH, Bitmap.Config.ARGB_8888);
-        Canvas canvas = new Canvas(full);
-        for (int y = 0; y < capH; y += vh) {
-            final int targetY = y;
-            final int sliceH = Math.min(vh, capH - y);
-            Bitmap slice = Bitmap.createBitmap(vw, sliceH, Bitmap.Config.ARGB_8888);
-            runOnUiSync(() -> {
-                wv.scrollTo(dims[2], targetY);
-                Canvas sc = new Canvas(slice);
-                sc.translate(-wv.getScrollX(), -wv.getScrollY());
-                wv.draw(sc);
-            });
-            canvas.drawBitmap(slice, 0f, (float) y, null);
-            slice.recycle();
-        }
-        runOnUiSync(() -> wv.scrollTo(dims[2], dims[3]));
-        return scaleDownIfHuge(full, 1080);
     }
 
     private static Bitmap scaleDownIfHuge(Bitmap src, int maxW) {
@@ -2119,285 +2628,5 @@ public final class NativeBrowserView extends FrameLayout {
             case "pagedown": return KeyEvent.KEYCODE_PAGE_DOWN;
             default: return null;
         }
-    }
-
-    // --- Injected DOM Scripts ---
-
-    private static String buildSnapshotScript(int maxElements, int maxText, boolean includeAll) {
-        return "(() => {\n"
-                + "const maxEl = " + maxElements + ";\n"
-                + "const maxTxt = " + maxText + ";\n"
-                + "const includeAll = " + (includeAll ? "true" : "false") + ";\n"
-                + "const refs = new Map();\n"
-                + "window.__deckRefs = refs;\n"
-                + "const ROLES = new Set(['button','link','textbox','searchbox','combobox','checkbox','radio','tab','menuitem','switch','option']);\n"
-                + "const norm = s => String(s || '').replace(/\\s+/g, ' ').trim();\n"
-                + "const cut = (s, n = 120) => { const t = norm(s); return t.length > n ? t.slice(0, n - 1) + '…' : t; };\n"
-                + "function isVisible(el, rect) {\n"
-                + "  if (!rect || rect.width < 4 || rect.height < 4) return false;\n"
-                + "  const st = el.ownerDocument.defaultView.getComputedStyle(el);\n"
-                + "  if (!st || st.display === 'none' || st.visibility === 'hidden' || parseFloat(st.opacity) === 0) return false;\n"
-                + "  return true;\n"
-                + "}\n"
-                + "function isInteractive(el, st) {\n"
-                + "  const tag = el.tagName;\n"
-                + "  if (tag === 'INPUT') return (el.getAttribute('type') || 'text').toLowerCase() !== 'hidden';\n"
-                + "  if (tag === 'BUTTON' || tag === 'SELECT' || tag === 'TEXTAREA' || tag === 'SUMMARY') return true;\n"
-                + "  if (tag === 'A') return el.hasAttribute('href') || !!el.getAttribute('role');\n"
-                + "  const role = (el.getAttribute('role') || '').toLowerCase();\n"
-                + "  if (ROLES.has(role)) return true;\n"
-                + "  const ce = el.getAttribute('contenteditable');\n"
-                + "  if (ce === '' || ce === 'true') return true;\n"
-                + "  if (el.hasAttribute('onclick')) return true;\n"
-                + "  if (st && st.cursor === 'pointer' && el.children.length <= 3 && norm(el.innerText || '').length > 0 && norm(el.innerText || '').length <= 80) return true;\n"
-                + "  return false;\n"
-                + "}\n"
-                + "function labelFor(el) {\n"
-                + "  const doc = el.ownerDocument;\n"
-                + "  let lbl = el.getAttribute('aria-label') || '';\n"
-                + "  if (!lbl && el.id) {\n"
-                + "    try { const forEl = doc.querySelector('label[for=\"' + CSS.escape(el.id) + '\"]'); if (forEl) lbl = forEl.innerText || forEl.textContent || ''; } catch {}\n"
-                + "  }\n"
-                + "  if (!lbl && el.closest) { const wrap = el.closest('label'); if (wrap) lbl = wrap.innerText || wrap.textContent || ''; }\n"
-                + "  return cut(lbl || el.getAttribute('title') || el.getAttribute('alt') || '', 100);\n"
-                + "}\n"
-                + "const candidates = []; const seen = new Set();\n"
-                + "function walk(root, offX, offY) {\n"
-                + "  if (!root) return;\n"
-                + "  const doc = root.ownerDocument || (root.nodeType === 9 ? root : document);\n"
-                + "  const win = doc.defaultView || window;\n"
-                + "  const stack = [root];\n"
-                + "  while (stack.length && candidates.length < 450) {\n"
-                + "    const node = stack.pop();\n"
-                + "    if (!node || node.nodeType !== 1) continue;\n"
-                + "    if (node.tagName === 'SCRIPT' || node.tagName === 'STYLE' || node.tagName === 'NOSCRIPT' || node.tagName === 'SVG') continue;\n"
-                + "    if (!seen.has(node)) {\n"
-                + "      seen.add(node);\n"
-                + "      const rect = node.getBoundingClientRect();\n"
-                + "      const st = win.getComputedStyle(node);\n"
-                + "      if (st && st.display !== 'none' && st.visibility !== 'hidden') {\n"
-                + "        if (isInteractive(node, st) && isVisible(node, rect)) {\n"
-                + "          const absRect = { x: Math.round(rect.left + offX), y: Math.round(rect.top + offY), w: Math.round(rect.width), h: Math.round(rect.height) };\n"
-                + "          const inView = absRect.y + absRect.h > 0 && absRect.x + absRect.w > 0 && absRect.y < window.innerHeight && absRect.x < window.innerWidth;\n"
-                + "          candidates.push({ el: node, rect: absRect, inView, offX, offY });\n"
-                + "        }\n"
-                + "        if (node.shadowRoot) { const ch = node.shadowRoot.children; for (let i = ch.length - 1; i >= 0; i--) stack.push(ch[i]); }\n"
-                + "        if (node.tagName === 'IFRAME') { try { const sd = node.contentDocument; if (sd && sd.body) walk(sd.body, offX + rect.left, offY + rect.top); } catch {} }\n"
-                + "      }\n"
-                + "    }\n"
-                + "    const children = node.children; for (let i = children.length - 1; i >= 0; i--) stack.push(children[i]);\n"
-                + "  }\n"
-                + "}\n"
-                + "if (document.body) walk(document.body, 0, 0);\n"
-                + "const prioritized = [...candidates.filter(c => c.inView), ...(includeAll ? candidates.filter(c => !c.inView) : candidates.filter(c => !c.inView).slice(0, maxEl))].slice(0, maxEl);\n"
-                + "const elements = prioritized.map((item, idx) => {\n"
-                + "  const ref = 'e' + (idx + 1); const el = item.el;\n"
-                + "  refs.set(ref, { el, offX: item.offX, offY: item.offY });\n"
-                + "  const tag = el.tagName.toLowerCase();\n"
-                + "  const type = tag === 'input' ? (el.getAttribute('type') || 'text').toLowerCase() : '';\n"
-                + "  let value = '';\n"
-                + "  if (tag === 'input' || tag === 'textarea') value = type === 'password' ? (el.value ? '***' : '') : cut(el.value, 80);\n"
-                + "  else if (tag === 'select') { const opt = el.options && el.options[el.selectedIndex]; value = cut(opt ? (opt.textContent || opt.value) : el.value, 80); }\n"
-                + "  const text = cut(el.innerText || el.textContent || (tag === 'input' && (type === 'submit' || type === 'button') ? el.value : ''), 100);\n"
-                + "  return { ref, tag, role: (el.getAttribute('role') || '').toLowerCase(), type, text, label: labelFor(el),\n"
-                + "    placeholder: cut(el.getAttribute('placeholder') || '', 60), value,\n"
-                + "    checked: (type === 'checkbox' || type === 'radio') ? !!el.checked : undefined,\n"
-                + "    disabled: !!el.disabled || el.getAttribute('aria-disabled') === 'true',\n"
-                + "    href: tag === 'a' ? cut(el.getAttribute('href') || '', 120) : '', inView: item.inView, rect: item.rect };\n"
-                + "});\n"
-                + "const rawText = (document.body ? document.body.innerText : '') || '';\n"
-                + "const cleanedText = rawText.replace(/[ \\t]+/g, ' ').replace(/\\n{3,}/g, '\\n\\n').trim();\n"
-                + "const text = cleanedText.length > maxTxt ? cleanedText.slice(0, maxTxt - 1) + '…' : cleanedText;\n"
-                + "const iframeSrcs = Array.from(document.querySelectorAll('iframe')).map(f => f.src || '').join(' ');\n"
-                + "const hintHaystack = (location.href + ' ' + document.title + ' ' + iframeSrcs + ' ' + cleanedText.slice(0, 6000));\n"
-                + "const captchaHint = /recaptcha|hcaptcha|turnstile|challenges\\.cloudflare|captcha|verify you are human|bist du ein mensch|bot-?pr[üu]fung|zugriff verweigert/i.test(hintHaystack);\n"
-                + "return { url: location.href, title: document.title || '',\n"
-                + "  scroll: { x: Math.round(window.scrollX), y: Math.round(window.scrollY), width: Math.round(document.documentElement.scrollWidth || 0), height: Math.round(document.documentElement.scrollHeight || 0), innerWidth: window.innerWidth, innerHeight: window.innerHeight },\n"
-                + "  captchaHint, totalFound: candidates.length, elements, text };\n"
-                + "})()";
-    }
-
-    private static String buildFindHelperJs() {
-        return "function __findTarget(target) {\n"
-                + "  if (/^e\\d+$/.test(target)) {\n"
-                + "    const entry = window.__deckRefs && window.__deckRefs.get(target);\n"
-                + "    if (!entry) return { error: 'Element-Ref \"' + target + '\" nicht gefunden. Bitte zuerst snapshot ausführen.' };\n"
-                + "    if (!entry.el || !entry.el.isConnected) return { error: 'Element-Ref \"' + target + '\" ist nicht mehr im DOM. Bitte snapshot wiederholen.' };\n"
-                + "    return entry;\n"
-                + "  }\n"
-                + "  function findShadow(root, sel) {\n"
-                + "    try { const d = root.querySelector(sel); if (d) return { el: d, offX: 0, offY: 0 }; } catch (e) { return { error: 'Ungültiger CSS-Selektor: ' + e.message }; }\n"
-                + "    const stack = [root.body || root.documentElement].filter(Boolean);\n"
-                + "    while (stack.length) {\n"
-                + "      const node = stack.pop();\n"
-                + "      if (node.shadowRoot) {\n"
-                + "        try { const hit = node.shadowRoot.querySelector(sel); if (hit) return { el: hit, offX: 0, offY: 0 }; } catch {}\n"
-                + "        for (let i = node.shadowRoot.children.length - 1; i >= 0; i--) stack.push(node.shadowRoot.children[i]);\n"
-                + "      }\n"
-                + "      for (let i = node.children.length - 1; i >= 0; i--) stack.push(node.children[i]);\n"
-                + "    }\n"
-                + "    return null;\n"
-                + "  }\n"
-                + "  const found = findShadow(document, target);\n"
-                + "  if (!found) return { error: 'Element nicht gefunden: ' + target };\n"
-                + "  return found;\n"
-                + "}\n";
-    }
-
-    private static String buildTargetInspectScript(String target) {
-        return "((target) => {\n" + buildFindHelperJs()
-                + "const entry = __findTarget(target);\n"
-                + "if (entry.error) return { ok: false, reason: entry.error };\n"
-                + "const el = entry.el;\n"
-                + "if (el.scrollIntoView) el.scrollIntoView({ block: 'center', inline: 'center', behavior: 'instant' });\n"
-                + "const rect = el.getBoundingClientRect();\n"
-                + "const x = Math.round(rect.left + entry.offX + rect.width / 2);\n"
-                + "const y = Math.round(rect.top + entry.offY + rect.height / 2);\n"
-                + "const owner = el.closest ? (el.closest('button, a, [role=\"button\"], input[type=\"submit\"]') || el) : el;\n"
-                + "const labelText = [el.innerText, el.textContent, el.value, el.getAttribute && el.getAttribute('aria-label'), el.getAttribute && el.getAttribute('title'),\n"
-                + "  owner !== el ? (owner.innerText || owner.getAttribute?.('aria-label') || '') : ''].filter(Boolean).join(' ').replace(/\\s+/g, ' ').trim();\n"
-                + "return { ok: true, tag: el.tagName.toLowerCase(), disabled: !!el.disabled || el.getAttribute?.('aria-disabled') === 'true',\n"
-                + "  x, y, innerWidth: window.innerWidth || 0, innerHeight: window.innerHeight || 0, labelText };\n"
-                + "})(" + JSONObject.quote(target) + ")";
-    }
-
-    private static String buildPointInspectScript(int x, int y) {
-        return "((x, y) => {\n"
-                + "const el = document.elementFromPoint(x, y);\n"
-                + "const iw = window.innerWidth || 0, ih = window.innerHeight || 0;\n"
-                + "if (!el) return { labelText: '', innerWidth: iw, innerHeight: ih };\n"
-                + "const owner = el.closest ? (el.closest('button, a, [role=\"button\"], input[type=\"submit\"]') || el) : el;\n"
-                + "const labelText = [owner.innerText, owner.textContent, owner.value, owner.getAttribute && owner.getAttribute('aria-label'), owner.getAttribute && owner.getAttribute('title')].filter(Boolean).join(' ').replace(/\\s+/g, ' ').trim();\n"
-                + "return { labelText, innerWidth: iw, innerHeight: ih };\n"
-                + "})(" + x + ", " + y + ")";
-    }
-
-    private static String buildDomClickScript(String target, int x, int y, boolean dbl) {
-        String tq = JSONObject.quote(target == null ? "" : target);
-        return "((target, x, y, dbl) => {\n" + buildFindHelperJs()
-                + "let el = null;\n"
-                + "if (target) { const entry = __findTarget(target); if (entry.error) return { ok: false, reason: entry.error }; el = entry.el; }\n"
-                + "else { el = document.elementFromPoint(x, y); if (!el) return { ok: false, reason: 'Kein Element an Punkt ' + x + ',' + y }; }\n"
-                + "if (el.focus) el.focus();\n"
-                + "for (let i = 0; i < (dbl ? 2 : 1); i++) {\n"
-                + "  el.dispatchEvent(new MouseEvent('mousedown', { bubbles: true, cancelable: true, clientX: x, clientY: y }));\n"
-                + "  el.dispatchEvent(new MouseEvent('mouseup', { bubbles: true, cancelable: true, clientX: x, clientY: y }));\n"
-                + "  if (typeof el.click === 'function') el.click();\n"
-                + "  else el.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true, clientX: x, clientY: y }));\n"
-                + "}\n"
-                + "if (dbl) el.dispatchEvent(new MouseEvent('dblclick', { bubbles: true, cancelable: true, clientX: x, clientY: y }));\n"
-                + "return { ok: true };\n"
-                + "})(" + tq + ", " + x + ", " + y + ", " + (dbl ? "true" : "false") + ")";
-    }
-
-    private static String buildInspectFormSubmitScript(String target) {
-        return "((target) => {\n" + buildFindHelperJs()
-                + "let el = document.activeElement;\n"
-                + "if (target) { const e = __findTarget(target); if (e && !e.error) el = e.el; }\n"
-                + "const form = el && el.closest ? el.closest('form') : null;\n"
-                + "if (!form) return { submitLabel: '' };\n"
-                + "const btn = form.querySelector('button[type=\"submit\"], button:not([type]), input[type=\"submit\"]');\n"
-                + "const txt = btn ? [btn.innerText, btn.textContent, btn.value, btn.getAttribute('aria-label')].filter(Boolean).join(' ') : '';\n"
-                + "return { submitLabel: txt.replace(/\\s+/g, ' ').trim() };\n"
-                + "})(" + JSONObject.quote(target == null ? "" : target) + ")";
-    }
-
-    private static String buildInspectActiveSubmitScript() {
-        return buildInspectFormSubmitScript("");
-    }
-
-    private static String buildTypeScript(String target, String text, boolean clear, boolean submit) {
-        return "((target, text, clear, submit) => {\n" + buildFindHelperJs()
-                + "let el = document.activeElement;\n"
-                + "if (target) { const entry = __findTarget(target); if (entry.error) return { ok: false, reason: entry.error }; el = entry.el; }\n"
-                + "if (!el) return { ok: false, reason: 'Kein aktives Eingabefeld.' };\n"
-                + "if (el.scrollIntoView) el.scrollIntoView({ block: 'center', inline: 'center', behavior: 'instant' });\n"
-                + "if (el.focus) el.focus();\n"
-                + "if (el.isContentEditable) {\n"
-                + "  if (clear) el.textContent = '';\n"
-                + "  el.textContent = (el.textContent || '') + text;\n"
-                + "  el.dispatchEvent(new Event('input', { bubbles: true }));\n"
-                + "} else {\n"
-                + "  const proto = el.tagName === 'TEXTAREA' ? HTMLTextAreaElement.prototype : (el.tagName === 'INPUT' ? HTMLInputElement.prototype : null);\n"
-                + "  const desc = proto && Object.getOwnPropertyDescriptor(proto, 'value');\n"
-                + "  const nextVal = clear ? text : ((el.value || '') + text);\n"
-                + "  if (desc && desc.set) desc.set.call(el, nextVal); else el.value = nextVal;\n"
-                + "  el.dispatchEvent(new Event('input', { bubbles: true }));\n"
-                + "  el.dispatchEvent(new Event('change', { bubbles: true }));\n"
-                + "}\n"
-                + "if (submit) {\n"
-                + "  const opts = { key: 'Enter', code: 'Enter', keyCode: 13, which: 13, bubbles: true, cancelable: true };\n"
-                + "  const kdOk = el.dispatchEvent(new KeyboardEvent('keydown', opts));\n"
-                + "  el.dispatchEvent(new KeyboardEvent('keypress', opts));\n"
-                + "  el.dispatchEvent(new KeyboardEvent('keyup', opts));\n"
-                + "  const form = el.closest ? el.closest('form') : null;\n"
-                + "  if (kdOk && form) {\n"
-                + "    if (typeof form.requestSubmit === 'function') form.requestSubmit();\n"
-                + "    else form.submit();\n"
-                + "  }\n"
-                + "}\n"
-                + "return { ok: true };\n"
-                + "})(" + JSONObject.quote(target == null ? "" : target) + ", " + JSONObject.quote(text) + ", " + (clear ? "true" : "false") + ", " + (submit ? "true" : "false") + ")";
-    }
-
-    private static String buildSelectScript(String target, String valueOrLabel) {
-        return "((target, wanted) => {\n" + buildFindHelperJs()
-                + "const entry = __findTarget(target);\n"
-                + "if (entry.error) return { ok: false, reason: entry.error };\n"
-                + "const el = entry.el;\n"
-                + "if (!el || !el.isConnected) return { ok: false, reason: 'Select-Element nicht gefunden: ' + target };\n"
-                + "if (el.tagName !== 'SELECT') return { ok: false, reason: 'Element ist kein <select>: ' + el.tagName };\n"
-                + "const opts = Array.from(el.options || []);\n"
-                + "const low = String(wanted).trim().toLowerCase();\n"
-                + "const match = opts.find(o => o.value === wanted) || opts.find(o => o.textContent.trim().toLowerCase() === low) || opts.find(o => o.textContent.trim().toLowerCase().includes(low));\n"
-                + "if (!match) return { ok: false, reason: 'Option nicht gefunden: ' + wanted };\n"
-                + "el.value = match.value;\n"
-                + "el.dispatchEvent(new Event('input', { bubbles: true }));\n"
-                + "el.dispatchEvent(new Event('change', { bubbles: true }));\n"
-                + "return { ok: true, value: match.value, label: match.textContent.trim() };\n"
-                + "})(" + JSONObject.quote(target) + ", " + JSONObject.quote(valueOrLabel) + ")";
-    }
-
-    private static String buildDomKeyScript(String keyName) {
-        return "((k) => {\n"
-                + "const el = document.activeElement || document.body;\n"
-                + "const opts = { key: k, code: k, bubbles: true, cancelable: true };\n"
-                + "el.dispatchEvent(new KeyboardEvent('keydown', opts));\n"
-                + "el.dispatchEvent(new KeyboardEvent('keypress', opts));\n"
-                + "el.dispatchEvent(new KeyboardEvent('keyup', opts));\n"
-                + "return true;\n"
-                + "})(" + JSONObject.quote(keyName) + ")";
-    }
-
-    private static String buildScrollScript(String dir) {
-        return "((dir) => {\n"
-                + "if (dir === 'top') { window.scrollTo({ top: 0, behavior: 'instant' }); return { ok: true }; }\n"
-                + "if (dir === 'bottom') { window.scrollTo({ top: document.documentElement.scrollHeight, behavior: 'instant' }); return { ok: true }; }\n"
-                + "let dy = dir === 'down' ? Math.round((window.innerHeight || 700) * 0.75) : (dir === 'up' ? -Math.round((window.innerHeight || 700) * 0.75) : Number(dir));\n"
-                + "if (!Number.isFinite(dy)) return { ok: false, reason: 'Ungültiger Scrollwert: ' + dir };\n"
-                + "const beforeY = window.scrollY;\n"
-                + "window.scrollBy({ top: dy, left: 0, behavior: 'instant' });\n"
-                + "if (window.scrollY === beforeY) {\n"
-                + "  const cand = Array.from(document.querySelectorAll('*')).find(el => { const st = getComputedStyle(el); return (st.overflowY === 'auto' || st.overflowY === 'scroll') && el.scrollHeight > el.clientHeight + 20; });\n"
-                + "  if (cand) cand.scrollTop += dy;\n"
-                + "}\n"
-                + "return { ok: true, y: Math.round(window.scrollY) };\n"
-                + "})(" + JSONObject.quote(dir) + ")";
-    }
-
-    private static String buildWaitForScript(String query) {
-        return "((q) => {\n"
-                + "try {\n"
-                + "  const el = document.querySelector(q);\n"
-                + "  if (el) {\n"
-                + "    const r = el.getBoundingClientRect();\n"
-                + "    const st = getComputedStyle(el);\n"
-                + "    if (r.width > 0 && r.height > 0 && st.display !== 'none' && st.visibility !== 'hidden') return { found: true, matched: 'selector' };\n"
-                + "  }\n"
-                + "} catch {}\n"
-                + "const bodyText = (document.body ? document.body.innerText : '') || '';\n"
-                + "if (bodyText.toLowerCase().includes(q.toLowerCase())) return { found: true, matched: 'text' };\n"
-                + "return { found: false };\n"
-                + "})(" + JSONObject.quote(query) + ")";
     }
 }

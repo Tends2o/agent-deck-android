@@ -1,6 +1,5 @@
 import crypto from 'node:crypto';
 
-const FRAME_EDGE_RE = /^[\s]*[│┃╹╻╰╭╮╯▀▄█▌▐░▒▓]+|[│┃╹╻╰╭╮╯─━╌┈┄═▀▄█▌▐░▒▓\s]+$/g;
 const DIVIDER_LINE_RE = /^[\s│┃╹╻╰╭╮╯─━╌┈┄═▀▄█▌▐░▒▓\-_=~.·•*]+$/;
 const NUMBERED_OPT_RE = /^([❯›>▶●]\s*)?(\d{1,2})[.)]\s+(.+)$/;
 const CURSOR_OPT_RE = /^([❯›>▶])\s+(.+)$/;

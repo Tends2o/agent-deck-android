@@ -118,6 +118,18 @@ export const AGENTS = Object.freeze({
     queue: 'deck',
     commands: ['/help','/model','/provider','/skills','/memory','/tools','/new','/resume','/compact','/status','/cron','/mcp','/doctor','/setup']
   },
+  local: {
+    name: 'Local',
+    alias: 'lo',
+    short: 'LO',
+    index: '08',
+    executable: process.execPath,
+    color: '#38BDF8',
+    tagline: 'Models on this phone',
+    interrupt: 'escape',
+    queue: 'deck',
+    commands: ['/help','/model','/mode','/tools','/think','/clear']
+  },
   shell: {
     name: 'Terminal',
     alias: 'sh',
@@ -160,6 +172,7 @@ export function defaultRoots() {
 
 export function cleanPath() {
   const parts = [
+    process.env.DECK_PATH_FIRST,                 // nur für Tests: z. B. ein nachgebauter Rekorder
     path.join(HOME, '.grok', 'bin'),
     path.join(HOME, '.local', 'bin'),
     path.join(PREFIX, 'bin'),
@@ -209,7 +222,7 @@ export function decodeControlOutput(bytes) {
 
 export function agentArgs(agent, opts = {}) {
   if (!Object.hasOwn(AGENTS, agent)) {
-    throw new ApiError(400, 'Nur Antigravity, Claude Code, Codex, Grok, OpenCode, Hermes und Terminal sind erlaubt.');
+    throw new ApiError(400, 'Nur Antigravity, Claude Code, Codex, Grok, OpenCode, Hermes, Local und Terminal sind erlaubt.');
   }
   const args = [];
   const model = String(opts.model || '').trim();
@@ -217,10 +230,12 @@ export function agentArgs(agent, opts = {}) {
     throw new ApiError(400, 'Ungültiges Modell.');
   }
   const mode = opts.mode || 'local';
-  if (!['local', 'server', 'manual', 'plan', 'edit', 'auto'].includes(mode)) {
+  if (!['local', 'server', 'manual', 'plan', 'edit', 'auto', 'guarded'].includes(mode)) {
     throw new ApiError(400, 'Unbekannter Berechtigungsmodus.');
   }
-  const effectiveMode = mode === 'server' ? 'local' : mode;
+  // „guarded“: Claudes Auto-Modus, in dem ein zweites Modell riskante Schritte prüft. „auto“ heißt aus alter
+  // Gewohnheit „ohne jede Prüfung“; andere Agenten kennen den geprüften Modus nicht und fragen dann nach.
+  const effectiveMode = mode === 'server' ? 'local' : mode === 'guarded' && agent !== 'claude' ? 'manual' : mode;
   const effort = String(opts.effort || '').trim();
   if (effort && !['low', 'medium', 'high', 'xhigh', 'max'].includes(effort)) {
     throw new ApiError(400, 'Ungültiger Effort.');
@@ -240,8 +255,11 @@ export function agentArgs(agent, opts = {}) {
     else if (opts.sessionId) args.push('--session-id', opts.sessionId);
     if (effectiveMode === 'local' || effectiveMode === 'auto') args.push('--dangerously-skip-permissions');
     else if (effectiveMode === 'manual') args.push('--permission-mode', 'manual');
+    else if (effectiveMode === 'guarded') args.push('--permission-mode', 'auto');
     else args.push('--permission-mode', effectiveMode === 'edit' ? 'acceptEdits' : 'plan');
     if (effort) args.push('--effort', effort);
+    if (opts.pluginDir) args.push('--plugin-dir', opts.pluginDir);
+    if (opts.settingsFile) args.push('--settings', opts.settingsFile);
   } else if (agent === 'codex') {
     if (opts.nativeId) args.push('resume', opts.nativeId);
     if (effectiveMode === 'auto') args.push('--dangerously-bypass-approvals-and-sandbox');
@@ -263,6 +281,10 @@ export function agentArgs(agent, opts = {}) {
     if (opts.nativeId) args.push('--resume', opts.nativeId);
     if (effectiveMode === 'local' || effectiveMode === 'auto') args.push('--yolo');
     if (effort) args.push('--reasoning', effort);
+  } else if (agent === 'local') {
+    // Kleine Modelle irren sich öfter. Ohne ausdrückliche Wahl fragt dieser Agent deshalb vor jeder Änderung.
+    const script = fileURLToPath(new URL('./local/agent.mjs', import.meta.url));
+    args.push(script, '--root', String(opts.localRoot || ''), '--session-id', String(opts.nativeId || opts.sessionId), '--mode', opts.mode ? effectiveMode : 'manual');
   } else if (agent === 'fake') {
     const script = fileURLToPath(new URL('../tests/tools/fake-agent.mjs', import.meta.url));
     args.push(script, '--session-id', String(opts.nativeId || opts.sessionId || 'fake-session'));
@@ -272,7 +294,7 @@ export function agentArgs(agent, opts = {}) {
   return args;
 }
 
-const forbidden = /(^|\/)(\.ssh|\.aws|\.gnupg|\.codex|\.claude|\.grok|\.gemini|\.antigravity|\.config|\.local|\.cache|\.git)(\/|$)|(^|\/)\.agent-deck\/(local-token|secrets\.json|settings\.json|sessions\.json|schedules\.json|usage-cache\.json|env-[^/]+)$|(^|\/)(\.env(?:\..*)?|local-token|secrets\.json|api-keys\.json|secrets\.properties|keystore\.properties|keystore\.pass|auth\.json|credentials[^/]*|[^/]*\.(?:pem|key|keystore|jks))($|\/)/i;
+const forbidden = /(^|\/)(\.ssh|\.aws|\.gnupg|\.codex|\.claude|\.grok|\.gemini|\.antigravity|\.config|\.local|\.cache|\.git)(\/|$)|(^|\/)\.agent-deck\/(local-token|secrets\.json|settings\.json|sessions\.json|schedules\.json|usage-cache\.json|env-[^/]+|brain\/(?!context\/).*|brain|local\/(?:key|ctl\.sock|chats(?:\/.*)?))$|(^|\/)(\.env(?:\..*)?|local-token|secrets\.json|api-keys\.json|secrets\.properties|keystore\.properties|keystore\.pass|auth\.json|credentials[^/]*|[^/]*\.(?:pem|key|keystore|jks))($|\/)/i;
 
 export function safePath(input, roots = defaultRoots(), { allowMissing = false } = {}) {
   if (typeof input !== 'string' || input.includes('\0') || !path.isAbsolute(input)) {

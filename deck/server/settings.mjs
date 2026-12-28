@@ -7,18 +7,24 @@ export const SUPPORTED_LANGUAGES = Object.freeze(['auto', ...SUPPORTED_SERVER_LA
 
 export const DICTATION_LANGUAGES = Object.freeze([
   'auto', 'en', 'de', 'es', 'fr', 'it', 'pt', 'tr', 'ja', 'zh',
-  'nl', 'pl', 'ru', 'ko', 'ar', 'hi', 'uk', 'sv', 'cs'
+  'nl', 'pl', 'ru', 'ko', 'ar', 'hi', 'uk', 'sv', 'cs', 'da', 'el', 'id', 'no'
 ]);
 
+// Standard ist die Spracherkennung von Claude Code selbst. Eigene Cloud-Anbieter bleiben wählbar.
+export const NATIVE_STT = 'claude-code';
+/** Erkennung mit einem Modell auf diesem Gerät (server/local); es verlässt nichts das Handy. */
+export const PHONE_STT = 'phone';
+
 export const STT_PROVIDERS = Object.freeze({
-  'android-local': Object.freeze({
-    id: 'android-local',
-    label: 'Android Local',
+  [NATIVE_STT]: Object.freeze({
+    id: NATIVE_STT,
+    label: 'Claude Code',
     cloud: false,
     defaultModel: '',
     endpoint: '',
     envVar: ''
   }),
+  [PHONE_STT]: Object.freeze({ id: PHONE_STT, label: 'On this phone', cloud: false, defaultModel: '', endpoint: '', envVar: '' }),
   openrouter: Object.freeze({
     id: 'openrouter',
     label: 'OpenRouter',
@@ -60,6 +66,8 @@ export const STT_PROVIDERS = Object.freeze({
     envVar: 'STT_API_KEY'
   })
 });
+
+export const CLAUDE_MODES = Object.freeze(['guarded', 'plan', 'edit', 'manual', 'local']);
 
 export const AGENT_KEY_NAMES = Object.freeze([
   'ANTHROPIC_API_KEY',
@@ -144,12 +152,17 @@ export function createSettingsStore(stateDir, envSource = process.env) {
   const defaultSettings = () => ({
     language: 'auto',
     stt: {
-      provider: envSource.OPENROUTER_API_KEY ? 'openrouter' : 'android-local',
+      provider: NATIVE_STT,
       model: '',
       endpoint: '',
       language: 'auto',
-      prompt: ''
-    }
+      prompt: '',
+      direct: true
+    },
+    // Neue Claude-Sitzungen: Leitung zur App, Berechtigungsmodus für den Schnellstart, Sicherheitsnetz.
+    claude: { link: true, mode: 'local', guard: false },
+    // Zweites Gehirn: Verzeichnis auf diesem Gerät; Hinweis für alle Agenten nur auf Wunsch.
+    brain: { index: true, agents: false }
   });
 
   const defaultSecrets = () => ({
@@ -165,7 +178,8 @@ export function createSettingsStore(stateDir, envSource = process.env) {
     if (rawSettings) {
       const def = defaultSettings();
       const rawStt = rawSettings.stt && typeof rawSettings.stt === 'object' ? rawSettings.stt : {};
-      const provider = Object.hasOwn(STT_PROVIDERS, rawStt.provider) ? rawStt.provider : 'android-local';
+      // Ältere Fassungen kannten hier die Android-Spracherkennung; sie ist durch Claude Code ersetzt.
+      const provider = Object.hasOwn(STT_PROVIDERS, rawStt.provider) ? rawStt.provider : NATIVE_STT;
       settings = {
         language: SUPPORTED_LANGUAGES.includes(rawSettings.language) ? rawSettings.language : def.language,
         stt: {
@@ -173,16 +187,24 @@ export function createSettingsStore(stateDir, envSource = process.env) {
           model: typeof rawStt.model === 'string' ? rawStt.model.slice(0, 180) : '',
           endpoint: typeof rawStt.endpoint === 'string' ? rawStt.endpoint.slice(0, 500) : '',
           language: normalizeIsoLanguage(rawStt.language) || 'auto',
-          prompt: typeof rawStt.prompt === 'string' ? rawStt.prompt.slice(0, 300) : ''
-        }
+          prompt: typeof rawStt.prompt === 'string' ? rawStt.prompt.slice(0, 300) : '',
+          direct: rawStt.direct !== false
+        },
+        claude: {
+          link: rawSettings.claude?.link !== false,
+          mode: CLAUDE_MODES.includes(rawSettings.claude?.mode) ? rawSettings.claude.mode : def.claude.mode,
+          guard: rawSettings.claude?.guard === true
+        },
+        brain: { index: rawSettings.brain?.index !== false, agents: rawSettings.brain?.agents === true }
       };
+      if (rawStt.provider && rawStt.provider !== provider) writeJsonAtomic(settingsFile, settings);
     }
     const rawSecrets = readJson(secretsFile, null);
     if (rawSecrets) {
       const sttKeys = {};
       if (rawSecrets.sttKeys && typeof rawSecrets.sttKeys === 'object') {
         for (const p of Object.keys(STT_PROVIDERS)) {
-          if (p === 'android-local') continue;
+          if (!STT_PROVIDERS[p].cloud) continue;
           const v = rawSecrets.sttKeys[p];
           if (typeof v === 'string' && v.trim()) sttKeys[p] = v.trim();
         }
@@ -252,7 +274,7 @@ export function createSettingsStore(stateDir, envSource = process.env) {
       };
     }
     const activeProvider = settings.stt.provider;
-    const activeDef = STT_PROVIDERS[activeProvider] || STT_PROVIDERS['android-local'];
+    const activeDef = STT_PROVIDERS[activeProvider] || STT_PROVIDERS[NATIVE_STT];
     const activeEff = effectiveSttKey(activeProvider);
     return {
       language: settings.language,
@@ -263,11 +285,14 @@ export function createSettingsStore(stateDir, envSource = process.env) {
         endpoint: settings.stt.endpoint,
         language: settings.stt.language,
         prompt: settings.stt.prompt,
+        direct: settings.stt.direct !== false,
         cloudReady: isCloudReady(activeProvider),
         keyConfigured: !!activeEff.key,
         keyHint: activeEff.key ? maskSecret(activeEff.key) : '',
         providers
       },
+      claude: { ...settings.claude },
+      brain: { ...settings.brain },
       agentKeys
     };
   }
@@ -286,6 +311,23 @@ export function createSettingsStore(stateDir, envSource = process.env) {
         throw new ApiError(400, serverT(lang, 'invalid_language'));
       }
       settings.language = nextLang;
+      settingsDirty = true;
+    }
+
+    if (patch.claude && typeof patch.claude === 'object' && !Array.isArray(patch.claude)) {
+      const c = patch.claude;
+      if (c.mode !== undefined) {
+        if (!CLAUDE_MODES.includes(c.mode)) throw new ApiError(400, 'Unbekannter Berechtigungsmodus.');
+        settings.claude.mode = c.mode;
+      }
+      if (typeof c.link === 'boolean') settings.claude.link = c.link;
+      if (typeof c.guard === 'boolean') settings.claude.guard = c.guard;
+      settingsDirty = true;
+    }
+
+    if (patch.brain && typeof patch.brain === 'object' && !Array.isArray(patch.brain)) {
+      if (typeof patch.brain.index === 'boolean') settings.brain.index = patch.brain.index;
+      if (typeof patch.brain.agents === 'boolean') settings.brain.agents = patch.brain.agents;
       settingsDirty = true;
     }
 
@@ -320,9 +362,13 @@ export function createSettingsStore(stateDir, envSource = process.env) {
         settings.stt.prompt = String(s.prompt || '').replace(/[\0\r\n]+/g, ' ').trim().slice(0, 300);
         settingsDirty = true;
       }
+      if (s.direct !== undefined) {
+        settings.stt.direct = !!s.direct;
+        settingsDirty = true;
+      }
       if (s.apiKey !== undefined) {
         const targetProvider = Object.hasOwn(STT_PROVIDERS, s.keyProvider) ? s.keyProvider : settings.stt.provider;
-        if (targetProvider !== 'android-local') {
+        if (STT_PROVIDERS[targetProvider].cloud) {
           const clean = sanitizeSecretValue(s.apiKey, lang);
           if (clean) secrets.sttKeys[targetProvider] = clean;
           else delete secrets.sttKeys[targetProvider];
@@ -331,7 +377,7 @@ export function createSettingsStore(stateDir, envSource = process.env) {
       }
       if (s.keys && typeof s.keys === 'object' && !Array.isArray(s.keys)) {
         for (const [prov, val] of Object.entries(s.keys)) {
-          if (!Object.hasOwn(STT_PROVIDERS, prov) || prov === 'android-local') continue;
+          if (!Object.hasOwn(STT_PROVIDERS, prov) || !STT_PROVIDERS[prov].cloud) continue;
           const clean = sanitizeSecretValue(val, lang);
           if (clean) secrets.sttKeys[prov] = clean;
           else delete secrets.sttKeys[prov];
@@ -357,7 +403,7 @@ export function createSettingsStore(stateDir, envSource = process.env) {
 
   function resolveSttRuntime(langOverride) {
     const providerId = settings.stt.provider;
-    const def = STT_PROVIDERS[providerId] || STT_PROVIDERS['android-local'];
+    const def = STT_PROVIDERS[providerId] || STT_PROVIDERS[NATIVE_STT];
     const endpoint = providerId === 'custom' ? settings.stt.endpoint : def.endpoint;
     const model = settings.stt.model || def.defaultModel;
     const eff = effectiveSttKey(providerId);
@@ -396,8 +442,22 @@ export function createSettingsStore(stateDir, envSource = process.env) {
     return settings.language || 'auto';
   }
 
+  /** Sprache fürs Diktat: eigene Wahl, sonst App-Sprache, sonst Systemsprache. */
+  function dictationLanguage(systemLang = '') {
+    for (const candidate of [settings.stt.language, settings.language, systemLang]) {
+      const iso = normalizeIsoLanguage(candidate);
+      if (iso && iso !== 'auto') return iso;
+    }
+    return 'en';
+  }
+
   return {
     getLanguage,
+    dictationLanguage,
+    claude: () => settings.claude,
+    brain: () => settings.brain,
+    dictationDirect: () => settings.stt.direct !== false,
+    dictationOnPhone: () => settings.stt.provider === PHONE_STT,
     getPublicSettings,
     patchSettings,
     resolveSttRuntime,

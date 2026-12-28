@@ -27,11 +27,9 @@
   let popSelected = 0;
   let atMatchRange = null; // { start, end }
 
-  // Dictation tracking
-  let dictAnchorStart = null;
-  let dictAnchorEnd = null;
-  let dictOriginalSlice = '';
-  let dictRecording = false;
+  // Diktierter Bereich. Gehört zu einem bestimmten Chat und wandert mit, wenn davor oder darin getippt wird.
+  // { sid, start, end, original, value, last, skip }
+  let dict = null;
   let tempPlaceholder = '';
 
   function app() {
@@ -305,11 +303,12 @@
     if (val.startsWith('/') && !/[\s\n]/.test(val.slice(0, cur)) && cur <= val.length && !val.includes('\n')) {
       const cmds = app().getConfig?.()?.agents?.[curSess?.agent]?.commands || [];
       const needle = val.toLowerCase();
-      const matched = cmds.filter(c => c.toLowerCase().includes(needle));
+      const matched = global.DeckClaude?.findCommands?.(curSess, needle)
+        || cmds.filter(c => c.toLowerCase().includes(needle)).map(c => ({ label: c, value: c }));
       if (matched.length) {
         popMode = 'slash';
         popSelected = 0;
-        popItems = matched.map(c => ({ label: c, value: c }));
+        popItems = matched;
         renderPop();
         return;
       }
@@ -378,6 +377,7 @@
     const sid = cur.id;
     const clientMsgId = uuid();
     pushHistory(sid, cleanText || fullText);
+    if (cur.agent === 'claude') global.DeckClaude?.noteCommand?.(cleanText);
 
     store()?.addOptimistic?.(sid, {
       clientMsgId,
@@ -395,13 +395,13 @@
         clientMsgId,
         attachments: attsCopy.map(a => ({ name: a.name, path: a.path, mime: a.mime, size: a.size, w: a.w, h: a.h, blob: a.blob }))
       });
-      if (global.Android?.haptic) try { global.Android.haptic(); } catch {}
+      global.DeckMotion?.haptic('click');
       const st = res?.state || 'sent';
       store()?.resolveOptimistic?.(sid, clientMsgId, { state: st, sentAt: Date.now() });
       chat().renderOutbox?.(false);
       return true;
     } catch (err) {
-      if (global.Android?.haptic) try { global.Android.haptic(); } catch {}
+      global.DeckMotion?.haptic('click');
       if (err?.status === 409 && err?.data && Object.hasOwn(err.data, 'interaction')) {
         store()?.resolveOptimistic?.(sid, clientMsgId, { state: 'failed', error: err.message || 'Interaktion offen' });
         store()?.applyInteraction?.(sid, err.data.interaction || null);
@@ -419,9 +419,10 @@
     if (!inputEl) return;
     const cur = app().getCurrent?.();
     if (!cur?.id) return;
-    if (dictRecording) {
-      app().stopDictationKeepText?.();
-      dictRecording = false;
+    // Mitten im Diktat gesendet: erst den letzten Satz fertig schreiben lassen, dann abschicken.
+    if (global.DeckVoice?.isFor?.('composer', cur.id)) {
+      global.DeckVoice.finish({ sendAfter: true });
+      return;
     }
     const cleanText = inputEl.value;
     const currentAtts = [...attachments];
@@ -430,7 +431,7 @@
       const live = app().sessionLiveState ? app().sessionLiveState(cur) : cur.liveState;
       if (live === 'working') {
         const intr = app().getConfig?.()?.agents?.[cur.agent]?.interrupt || 'escape';
-        if (global.Android?.haptic) try { global.Android.haptic(); } catch {}
+        global.DeckMotion?.haptic('click');
         await app().sendKey?.(intr);
       }
       return;
@@ -447,9 +448,7 @@
     renderChips();
     closePop();
     clearDraft(cur.id);
-    dictAnchorStart = null;
-    dictAnchorEnd = null;
-    dictOriginalSlice = '';
+    dict = null;
     autoResize();
     syncState();
     await sendDirect(mergedText, currentAtts);
@@ -501,7 +500,9 @@
     if (!cur) return;
     const hasGallery = (store()?.getMediaGallery?.(cur.id) || []).length > 0;
     const cmds = app().getConfig?.()?.agents?.[cur.agent]?.commands || [];
+    const ideas = global.DeckClaude?.menuEntries?.(cur) || [];
     app().modal?.(t('attach_title'), `
+      ${ideas.length ? `<div class="cl-acts">${ideas.map((x, i) => `<button class="cl-act" data-idea="${i}"><span>${esc(x.title)}</span><small>${esc(x.sub)}</small></button>`).join('')}</div>` : ''}
       <div class="menu-list">
         <button id="c2-att-files">${esc(t('attach_files'))}</button>
         <button id="c2-att-photo">${esc(t('attach_photo'))}</button>
@@ -510,6 +511,7 @@
         <button id="c2-att-clip">${esc(t('attach_clipboard'))}</button>
         ${cmds.length ? `<button id="c2-att-cmd">${esc(t('attach_commands'))}</button>` : ''}
       </div>`);
+    for (const b of document.querySelectorAll('[data-idea]')) b.onclick = () => ideas[Number(b.dataset.idea)].run();
     document.getElementById('c2-att-files').onclick = () => {
       app().closeModal?.();
       const fi = document.getElementById('file-input');
@@ -548,6 +550,12 @@
     const cmdBtn = document.getElementById('c2-att-cmd');
     if (cmdBtn) {
       cmdBtn.onclick = () => {
+        if (cur.agent === 'claude' && global.DeckClaude?.findCommands?.(cur, '')) {
+          app().closeModal?.();
+          insertText('/');
+          checkAutocomplete();
+          return;
+        }
         app().modal?.(t('commands_title'), `
           <div class="menu-list">${cmds.map(c => `<button data-c2-cmd="${esc(c)}">${esc(c)}</button>`).join('')}</div>`);
         for (const b of document.querySelectorAll('[data-c2-cmd]')) {
@@ -571,11 +579,13 @@
       <div id="c2-comp-chips" class="c2-comp-chips" hidden></div>
       <div class="c2-comp-row">
         <button id="c2-comp-attach" class="c2-comp-icon" type="button" aria-label="${esc(t('composer_attach_aria'))}">
-          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m21.44 11.05-9.19 9.19a6 6 0 0 1-8.49-8.49l8.57-8.57A4 4 0 1 1 18 8.84l-8.59 8.57a2 2 0 0 1-2.83-2.83l8.49-8.48"/></svg>
+          <svg class="ico-x" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M18 6 6 18M6 6l12 12"/></svg>
+          <svg class="ico-main" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m21.44 11.05-9.19 9.19a6 6 0 0 1-8.49-8.49l8.57-8.57A4 4 0 1 1 18 8.84l-8.59 8.57a2 2 0 0 1-2.83-2.83l8.49-8.48"/></svg>
         </button>
         <textarea id="c2-comp-input" rows="1" enterkeyhint="enter"></textarea>
-        <button id="c2-comp-dict" class="c2-comp-icon" type="button" aria-label="${esc(t('composer_dict_aria'))}">
-          <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 2a3 3 0 0 0-3 3v7a3 3 0 0 0 6 0V5a3 3 0 0 0-3-3z"/><path d="M19 10v2a7 7 0 0 1-14 0v-2"/><line x1="12" y1="19" x2="12" y2="22"/></svg>
+        <button id="c2-comp-dict" class="c2-comp-icon c2-comp-dict" type="button" aria-label="${esc(t('composer_dict_aria'))}">
+          <svg class="ico-done" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20 6 9 17l-5-5"/></svg>
+          <svg class="ico-main" width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 2a3 3 0 0 0-3 3v7a3 3 0 0 0 6 0V5a3 3 0 0 0-3-3z"/><path d="M19 10v2a7 7 0 0 1-14 0v-2"/><line x1="12" y1="19" x2="12" y2="22"/></svg>
         </button>
         <button id="c2-comp-live" class="c2-comp-live" type="button" aria-label="${esc(t('dock_live'))}" title="${esc(t('dock_live'))}" hidden>
           <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2 10v3"/><path d="M6 6v11"/><path d="M10 3v18"/><path d="M14 8v7"/><path d="M18 5v13"/><path d="M22 10v3"/></svg>
@@ -593,10 +603,15 @@
     sendBtn = document.getElementById('c2-comp-send');
 
     attachBtn.onpointerdown = e => e.preventDefault();
-    attachBtn.onclick = () => openAttachMenu();
+    attachBtn.onclick = () => {
+      if (dictating()) { global.DeckMotion?.haptic?.('reject'); global.DeckVoice.cancel(); return; }
+      openAttachMenu();
+    };
 
-    dictBtn.onpointerdown = e => e.preventDefault();
-    dictBtn.onclick = () => app().triggerDictation?.({ target: 'composer' });
+    global.DeckVoice?.bind?.(dictBtn, () => {
+      const cur = app().getCurrent?.();
+      return cur?.id ? { target: 'composer', sessionId: cur.id, sendButton: sendBtn } : null;
+    });
 
     if (liveBtn) {
       liveBtn.onpointerdown = e => e.preventDefault();
@@ -641,6 +656,7 @@
       }, 160);
     });
     inputEl.addEventListener('input', () => {
+      if (dict?.sid === currentSessionId) trackEdit();
       autoResize();
       scheduleDraftSave();
       checkAutocomplete();
@@ -724,9 +740,6 @@
     currentSessionId = nextSid;
     tempPlaceholder = '';
     closePop();
-    dictAnchorStart = null;
-    dictAnchorEnd = null;
-    dictOriginalSlice = '';
 
     for (const a of attachments) {
       if (a.previewUrl) try { URL.revokeObjectURL(a.previewUrl); } catch {}
@@ -734,6 +747,7 @@
 
     const draft = loadDraft(nextSid);
     inputEl.value = draft.text || '';
+    if (dict?.sid === nextSid) dict.value = inputEl.value;      // beim Diktieren hin und zurück gewechselt
     attachments = draft.attachments || [];
     renderChips();
     chat().select?.syncTray?.(nextSid);
@@ -753,15 +767,19 @@
 
     const hasContent = !!(inputEl.value.trim() || attachments.length || chat().select?.hasAutoPending?.(cur?.id));
     const live = cur && app().sessionLiveState ? app().sessionLiveState(cur) : cur?.liveState;
-    const showStop = !hasContent && live === 'working';
+    const speaking = dictating();
+    const waiting = speaking && global.DeckVoice.run?.sendAfter;
+    const showStop = !hasContent && !speaking && live === 'working';
 
-    attachBtn.setAttribute('aria-label', t('composer_attach_aria'));
-    dictBtn.setAttribute('aria-label', t('composer_dict_aria'));
-    dictBtn.classList.toggle('recording', dictRecording);
+    hostEl.classList.toggle('is-dictating', speaking);
+    hostEl.classList.toggle('is-finishing', speaking && global.DeckVoice.run?.phase === 'finishing');
+    if (speaking && !inputEl.value) inputEl.placeholder = t('dict_placeholder');
+    attachBtn.setAttribute('aria-label', t(speaking ? 'dock_cancel_aria' : 'composer_attach_aria'));
+    dictBtn.setAttribute('aria-label', t(speaking ? 'dict_done' : 'composer_dict_aria'));
     if (liveBtn) {
-      const supportsLive = cur?.agent === 'antigravity';
+      const supportsLive = cur?.agent === 'antigravity' || cur?.agent === 'local';
       const liveBusy = !!(app().isLiveVoiceConnecting?.() || app().isLiveVoiceActive?.());
-      liveBtn.hidden = !supportsLive;
+      liveBtn.hidden = !supportsLive || speaking;
       liveBtn.classList.toggle('is-compact', hasContent);
       liveBtn.classList.toggle('recording', liveBusy);
       liveBtn.setAttribute('aria-label', t('dock_live'));
@@ -770,8 +788,9 @@
       if (lbl) lbl.textContent = t('dock_live');
     }
     sendBtn.classList.toggle('is-stop', showStop);
-    sendBtn.classList.toggle('is-ready', hasContent);
-    sendBtn.disabled = !hasContent && !showStop;
+    sendBtn.classList.toggle('is-ready', hasContent || speaking);
+    sendBtn.classList.toggle('is-waiting', !!waiting);
+    sendBtn.disabled = !hasContent && !showStop && !speaking;
 
     if (showStop) {
       sendBtn.setAttribute('aria-label', t('composer_stop_aria'));
@@ -784,6 +803,18 @@
 
   function hasText() {
     return !!(inputEl && inputEl.value.trim().length > 0);
+  }
+
+  /** Den getippten Text herausnehmen (für Werkzeuge, die ihn weiterverwenden). Anhänge bleiben. */
+  function take() {
+    if (!ensureMounted()) return '';
+    const text = inputEl.value.trim();
+    if (!text) return '';
+    inputEl.value = '';
+    autoResize();
+    scheduleDraftSave();
+    syncState();
+    return text;
   }
 
   function insertText(text, focusAfter = true) {
@@ -800,94 +831,106 @@
     if (focusAfter) inputEl.focus();
   }
 
-  function ensureDictAnchor() {
-    if (dictAnchorStart !== null && dictAnchorEnd !== null) return;
-    const val = inputEl.value || '';
-    const focused = typeof document !== 'undefined' && document.activeElement === inputEl;
-    let s = inputEl.selectionStart;
-    let e = inputEl.selectionEnd;
-    if (!focused && s === 0 && e === 0 && val.length > 0) {
-      s = val.length;
-      e = val.length;
+  // --- Diktat -------------------------------------------------------------------------------------
+  const dictating = () => !!global.DeckVoice?.isFor?.('composer', currentSessionId);
+  const onScreen = sid => !!inputEl && sid === currentSessionId;
+  const draftText = sid => (onScreen(sid) ? inputEl.value : loadDraft(sid).text);
+
+  function beginDictation(sid) {
+    const val = draftText(sid);
+    let s = val.length, e = val.length;
+    if (onScreen(sid)) {
+      const focused = typeof document !== 'undefined' && document.activeElement === inputEl;
+      const a = inputEl.selectionStart, b = inputEl.selectionEnd;
+      // Ohne Fokus steht der Cursor auf 0 – dann gehört das Diktat ans Ende, nicht vor den Text.
+      if (Number.isFinite(a) && (focused || a > 0 || b > 0)) { s = a; e = Number.isFinite(b) ? b : a; }
     }
-    dictAnchorStart = Number.isFinite(s) ? s : val.length;
-    dictAnchorEnd = Number.isFinite(e) ? e : dictAnchorStart;
-    dictOriginalSlice = val.slice(dictAnchorStart, dictAnchorEnd);
+    dict = { sid, start: s, end: e, original: val.slice(s, e), value: val, last: '', skip: '' };
   }
 
-  function insertDictation(state, value) {
-    if (!ensureMounted()) return;
-    if (state === 'recording') {
-      dictRecording = true;
-      syncState();
-      return;
-    }
-    if (state === 'partial') {
-      dictRecording = true;
-      const txt = String(value || '');
-      ensureDictAnchor();
-      const val = inputEl.value;
-      const needsSpaceBefore = dictAnchorStart > 0 && !/\s$/.test(val.slice(0, dictAnchorStart));
-      const inserted = (needsSpaceBefore ? ' ' : '') + txt;
-      inputEl.value = val.slice(0, dictAnchorStart) + inserted + val.slice(dictAnchorEnd);
-      dictAnchorEnd = dictAnchorStart + inserted.length;
-      inputEl.setSelectionRange(dictAnchorEnd, dictAnchorEnd);
-      autoResize();
-      syncState();
-      return;
-    }
-    if (state === 'text') {
-      dictRecording = false;
-      const committed = String(value || '').trim();
-      if (committed) {
-        ensureDictAnchor();
-        const val = inputEl.value;
-        const needsSpaceBefore = dictAnchorStart > 0 && !/\s$/.test(val.slice(0, dictAnchorStart));
-        const inserted = (needsSpaceBefore ? ' ' : '') + committed + ' ';
-        inputEl.value = val.slice(0, dictAnchorStart) + inserted + val.slice(dictAnchorEnd);
-        const pos = dictAnchorStart + inserted.length;
-        inputEl.setSelectionRange(pos, pos);
-      } else if (dictAnchorStart !== null && dictAnchorEnd !== null) {
-        const val = inputEl.value;
-        inputEl.value = val.slice(0, dictAnchorStart) + dictOriginalSlice + val.slice(dictAnchorEnd);
-        const pos = dictAnchorStart + dictOriginalSlice.length;
-        inputEl.setSelectionRange(pos, pos);
-      }
-      dictAnchorStart = null;
-      dictAnchorEnd = null;
-      dictOriginalSlice = '';
-      autoResize();
-      scheduleDraftSave();
-      syncState();
-      return;
-    }
-    dictRecording = false;
-    if (dictAnchorStart !== null) scheduleDraftSave();
-    dictAnchorStart = null;
-    dictAnchorEnd = null;
-    dictOriginalSlice = '';
-    syncState();
+  // Wörter, die nach dem festgeschriebenen Teil dazugekommen sind.
+  function newWords(text, known) {
+    if (!known) return text;
+    const have = known.trim().split(/\s+/).length;
+    return text.trim().split(/\s+/).slice(have).join(' ');
   }
 
-  function setRecording(active) {
-    if (!ensureMounted()) return;
-    dictRecording = !!active;
-    syncState();
+  /** Der Nutzer hat während des Diktats selbst getippt: Bereich verschieben oder festschreiben. */
+  function trackEdit() {
+    const a = dict.value, b = inputEl.value;
+    const max = Math.min(a.length, b.length);
+    // Der Cursor steht nach jeder Eingabe am Ende der Änderung; das trennt gleiche Buchstaben sauber.
+    const tail = b.length - (inputEl.selectionStart ?? b.length);
+    let p = 0, q = 0;
+    if (tail <= max && a.endsWith(b.slice(b.length - tail))) q = tail;
+    while (p < max - q && a[p] === b[p]) p++;
+    while (q < max - p && a[a.length - 1 - q] === b[b.length - 1 - q]) q++;
+    const removed = a.length - p - q, delta = b.length - a.length;
+    dict.value = b;
+    if (!removed && !delta) return;
+    if (p + removed <= dict.start) {
+      dict.start += delta; dict.end += delta;
+      return;
+    }
+    if (p >= dict.end) return;
+    // Mitten im diktierten Text korrigiert: So bleibt er stehen, nur neue Wörter kommen danach dazu.
+    dict.start = dict.end = Math.max(p, Math.min(b.length, dict.end + delta));
+    dict.skip = dict.last;
+    dict.original = '';
   }
 
-  function cancelDictation() {
-    if (!ensureMounted()) return;
-    dictRecording = false;
-    if (inputEl && dictAnchorStart !== null && dictAnchorEnd !== null) {
-      const val = inputEl.value;
-      inputEl.value = val.slice(0, dictAnchorStart) + dictOriginalSlice + val.slice(dictAnchorEnd);
-      inputEl.setSelectionRange(dictAnchorStart, dictAnchorStart + dictOriginalSlice.length);
-      autoResize();
-      scheduleDraftSave();
+  function writeDictation(text, final) {
+    const val = draftText(dict.sid);
+    const rest = dict.skip ? newWords(text, dict.skip) : text;
+    const before = val.slice(0, dict.start), after = val.slice(dict.end);
+    let ins = rest;
+    if (rest) {
+      if (before && !/[\s([{„“"'«‚]$/.test(before)) ins = ' ' + ins;
+      if (final && !/^[\s.,;:!?)\]}]/.test(after)) ins += ' ';
+    } else if (!text && !dict.skip) ins = dict.original;
+    if (text) dict.last = text;
+    const next = before + ins + after;
+    const oldEnd = dict.end;
+    dict.end = dict.start + ins.length;
+    dict.value = next;
+    if (next === val) return;
+    if (!onScreen(dict.sid)) { storeDraftText(dict.sid, next); return; }
+    let s = inputEl.selectionStart ?? oldEnd, e = inputEl.selectionEnd ?? s;
+    const move = at => (at < dict.start ? at : at <= oldEnd ? dict.end : at + dict.end - oldEnd);
+    s = move(s); e = move(e);
+    inputEl.value = next;
+    inputEl.setSelectionRange(s, e);
+    autoResize();
+    if (s >= next.length) inputEl.scrollTop = inputEl.scrollHeight;
+  }
+
+  function storeDraftText(sid, text) {
+    try {
+      const old = loadDraft(sid);
+      if (!text && !old.attachments.length) localStorage.removeItem(draftKey(sid));
+      else localStorage.setItem(draftKey(sid), JSON.stringify({ text, attachments: old.attachments }));
+    } catch {}
+  }
+
+  /** Von voice.js: 'begin' · 'partial' · 'commit' · 'cancel', immer für einen bestimmten Chat. */
+  function dictation(kind, sid, text = '') {
+    if (!ensureMounted() || !sid) return;
+    if (kind === 'begin') { beginDictation(sid); syncState(); return; }
+    if (kind === 'settle') { if (dict?.sid === sid) { dict = null; if (onScreen(sid)) scheduleDraftSave(); } return; }
+    if (!dict || dict.sid !== sid) {
+      if (kind !== 'commit' && kind !== 'partial') return;
+      if (!text) return;
+      beginDictation(sid);
     }
-    dictAnchorStart = null;
-    dictAnchorEnd = null;
-    dictOriginalSlice = '';
+    if (kind === 'partial') { writeDictation(String(text), false); syncState(); return; }
+    const marked = kind === 'cancel' && !dict.skip && dict.original;
+    writeDictation(kind === 'commit' ? String(text).trim() : '', true);
+    const elsewhere = !onScreen(sid);
+    // Verworfen: Was vorher markiert war, ist danach wieder markiert.
+    if (marked && !elsewhere && inputEl.selectionStart === dict.end && inputEl.selectionEnd === dict.end) inputEl.setSelectionRange(dict.start, dict.end);
+    dict = null;
+    if (elsewhere) { if (kind === 'commit' && text) app().toast?.(t('dict_saved_elsewhere')); }
+    else { scheduleDraftSave(); checkAutocomplete(); }
     syncState();
   }
 
@@ -946,9 +989,13 @@
     syncState,
     hasText,
     insertText,
-    insertDictation,
-    setRecording,
-    cancelDictation,
+    /** Text für eine Sitzung bereitlegen, die gleich erst geöffnet wird. */
+    seedDraft: (sid, text) => { try { localStorage.setItem(draftKey(sid), JSON.stringify({ text, attachments: [] })); } catch {} },
+    take,
+    dictation,
+    submit: sid => { if (!sid || sid === currentSessionId) return submitFromComposer(); return undefined; },
+    hoverSend: on => sendBtn?.classList.toggle('is-target', !!on),
+    voicePlace: () => ({ host: hostEl?.querySelector('.c2-comp-row'), source: dictBtn, inset: 20 }),
     addAttachments,
     sendDirect,
     editDraft,

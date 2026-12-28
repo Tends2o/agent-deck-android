@@ -258,7 +258,7 @@ final class NativeBrowserBridge {
     private JSONObject dispatch(String method, String path, JSONObject b) throws NativeBrowserView.ApiError {
         if ("/health".equals(path) && "GET".equals(method)) {
             JSONObject r = new JSONObject();
-            try { r.put("ok", true).put("backend", "native-webview"); } catch (Exception ignored) {}
+            try { r.put("ok", true).put("backend", "geckoview"); } catch (Exception ignored) {}
             return r;
         }
         if ("/status".equals(path) && "GET".equals(method)) {

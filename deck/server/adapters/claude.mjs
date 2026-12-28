@@ -196,6 +196,19 @@ export const claudeAdapter = {
       const type = record.type;
       if (!type || typeof type !== 'string') return [];
 
+      // „Fertig, wenn …“ (/goal): gesetzt, beendet oder erreicht.
+      if (type === 'attachment' && record.attachment?.type === 'goal_status') {
+        const g = record.attachment;
+        const at = parseTsMs(record.timestamp) || Date.now();
+        const condition = String(g.condition || '').slice(0, 4000);
+        const reached = g.met === true && !g.sentinel;
+        const patch = [{ op: 'meta', patch: { goal: g.met ? null : { condition, since: at } } }];
+        if (reached && condition) {
+          patch.push({ op: 'upsert', item: { id: `${record.uuid || 'goal:' + src.offset}`, order: Number(src?.offset) || 0, kind: 'system', turn: currentTurn, time: at, text: condition, src, meta: { subtype: 'goal_met' } } });
+        }
+        return patch;
+      }
+
       if (IGNORED_TYPES.has(type) || type.startsWith('api-request') || type.startsWith('file-history-')) {
         return [];
       }
@@ -532,15 +545,18 @@ export const claudeAdapter = {
         const itemId = record.uuid || `user:${order}`;
 
         if (stripped.kind === 'command') {
+          // Ein Befehl mit einem Satz dahinter („/plan Baue …“) ist eine Nachricht des Nutzers.
+          const isMessage = !isSidechain && /\s/.test(String(stripped.args || '').trim());
+          if (isMessage) currentTurn = itemId;
           ops.push({
             op: 'upsert',
             item: {
               id: itemId,
               order,
-              kind: 'system',
+              kind: isMessage ? 'user' : 'system',
               turn: currentTurn,
               time: ts,
-              text: `${stripped.command}${stripped.args ? ' ' + stripped.args : ''} ausgeführt`,
+              text: `${stripped.command}${stripped.args ? ' ' + stripped.args : ''}`,
               src,
               meta: { command: stripped.command, args: stripped.args }
             }
@@ -587,6 +603,7 @@ export const claudeAdapter = {
           }
         };
         ops.push({ op: 'upsert', item: userItem });
+        if (!isSidechain) ops.push({ op: 'meta', patch: { spec: null } });
 
         for (const img of b64Images) {
           ops.push({
@@ -620,6 +637,8 @@ export const claudeAdapter = {
         const metaPatch = {};
         if (msg.model) metaPatch.model = msg.model;
         if (msg.usage) metaPatch.usage = msg.usage;
+        const effort = typeof record.effort === 'string' ? record.effort : record.effort?.level;
+        if (effort && !isSidechain) metaPatch.effort = String(effort);
         if (Object.keys(metaPatch).length) ops.push({ op: 'meta', patch: metaPatch });
 
         const blocks = Array.isArray(msg.content)
@@ -721,6 +740,9 @@ export const claudeAdapter = {
             };
             pendingTools.set(callId, item);
             ops.push({ op: 'upsert', item });
+            // Eine fertige Vorgabe (specs/*.md) bietet die App nach der Runde zum Bauen an.
+            const spec = !isSidechain && (kind === 'write' || kind === 'edit') && /(?:^|\/)(specs\/[^/]+\.md)$/.exec(file || '');
+            if (spec) ops.push({ op: 'meta', patch: { spec: { file, name: spec[1], at: ts } } });
           }
         }
         return ops;

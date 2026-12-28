@@ -235,6 +235,7 @@ export function createTranscriptHub({
   detachDelayMs = 120000,
   allowFileFn = null,
   isSessionWorking = () => false,
+  isLinked = () => false,
   getAllSessions = () => [],
   onSessionSwitch = null
 } = {}) {
@@ -242,8 +243,12 @@ export function createTranscriptHub({
   const cacheDir = path.join(STATE, 'chat-cache');
   fs.mkdirSync(cacheDir, { recursive: true, mode: 0o700 });
 
+  // Der eingebaute Agent schreibt seinen Verlauf im Format von Claude Code, aber an einen eigenen Ort.
+  const localHome = { DECK_CLAUDE_HOME: path.join(STATE, 'local', 'chats') };
+  const localAdapter = { ...claudeAdapter, name: 'local', locate: s => claudeAdapter.locate(s, localHome), listCandidates: (cwd, since) => claudeAdapter.listCandidates(cwd, since, localHome) };
   const adapters = new Map([
     ['claude', claudeAdapter],
+    ['local', localAdapter],
     ['fake', claudeAdapter],
     ['codex', codexAdapter],
     ['antigravity', antigravityAdapter],
@@ -262,6 +267,9 @@ export function createTranscriptHub({
     if (!adapter || typeof adapter.listCandidates !== 'function') return [];
     return adapter.listCandidates(cwd, sinceMs, customEnv);
   }
+
+  /** Verlaufsliste eines Agenten, wie sie history.py für die anderen liefert. */
+  const chats = async agent => (await listCandidates(agent)).filter(c => c.firstPrompt).map(c => ({ id: c.id, title: c.firstPrompt.slice(0, 140), cwd: c.cwd || HOME, updated: Math.round(c.updatedMs), agent }));
 
   async function canLocate(agent, nativeId, customEnv = env) {
     const adapter = adapters.get(agent);
@@ -295,39 +303,60 @@ export function createTranscriptHub({
     orderList.splice(lo, 0, id);
   }
 
+  function cachePayload(entry) {
+    return JSON.stringify({
+      v: 1,
+      adapter: entry.adapter.name,
+      nativeId: entry.session.nativeId || null,
+      file: entry.file || null,
+      ino: entry.ino ?? null,
+      size: entry.size ?? 0,
+      offset: entry.offset ?? 0,
+      orderBase: entry.orderBase ?? 0,
+      rev: entry.rev,
+      items: entry.order.map(id => entry.items.get(id)).filter(Boolean),
+      meta: entry.meta,
+      parserState: entry.parser
+        ? entry.parser.getState()
+        : (entry.poller ? entry.poller.getState() : null)
+    });
+  }
+
   function saveCacheSync(entry) {
     if (!entry || !entry.dirty) return;
     entry.dirty = false;
+    entry.saveSeq = (entry.saveSeq || 0) + 1;            // ein noch laufendes Speichern im Hintergrund ist damit überholt
     try {
-      const payload = {
-        v: 1,
-        adapter: entry.adapter.name,
-        nativeId: entry.session.nativeId || null,
-        file: entry.file || null,
-        ino: entry.ino ?? null,
-        size: entry.size ?? 0,
-        offset: entry.offset ?? 0,
-        orderBase: entry.orderBase ?? 0,
-        rev: entry.rev,
-        items: entry.order.map(id => entry.items.get(id)).filter(Boolean),
-        meta: entry.meta,
-        parserState: entry.parser
-          ? entry.parser.getState()
-          : (entry.poller ? entry.poller.getState() : null)
-      };
       const fp = cacheFileFor(entry.session.id);
-      fs.writeFileSync(fp + '.tmp', JSON.stringify(payload), { mode: 0o600 });
+      fs.writeFileSync(fp + '.tmp', cachePayload(entry), { mode: 0o600 });
       fs.renameSync(fp + '.tmp', fp);
     } catch {}
   }
 
-  function scheduleSave(entry) {
+  async function saveCache(entry) {
+    if (!entry.dirty || entry.stopped) return;
+    entry.dirty = false;
+    const seq = entry.saveSeq = (entry.saveSeq || 0) + 1;
+    const fp = cacheFileFor(entry.session.id), tmp = `${fp}.${seq % 2}.tmp`;
+    try {
+      await fs.promises.writeFile(tmp, cachePayload(entry), { mode: 0o600 });
+      if (entry.saveSeq === seq && !entry.stopped) fs.renameSync(tmp, fp);
+      else fs.rmSync(tmp, { force: true });
+    } catch {}
+  }
+
+  // Der Zwischenspeicher enthält immer den ganzen Chat (oft 2–4 MB). Während eine Antwort läuft, genügt alle
+  // 30 Sekunden ein Stand: Nach einem Absturz liest der Server ab der gespeicherten Stelle einfach weiter.
+  function scheduleSave(entry, delayMs = isSessionWorking(entry.session.id) ? 30000 : 3000) {
     entry.dirty = true;
-    if (entry.saveTimer) return;
+    const due = Date.now() + delayMs;
+    if (entry.saveTimer && entry.saveDue <= due) return;
+    clearTimeout(entry.saveTimer);
+    entry.saveDue = due;
     entry.saveTimer = setTimeout(() => {
       entry.saveTimer = null;
-      saveCacheSync(entry);
-    }, 2000);
+      saveCache(entry);
+    }, delayMs);
     entry.saveTimer.unref?.();
   }
 
@@ -375,6 +404,8 @@ export function createTranscriptHub({
         changedIds.add(item.id);
         if (!prev && item.kind === 'user') {
           emitter.emit('user-item', entry.session.id, item);
+        } else if (!prev && item.meta?.command) {
+          emitter.emit('user-item', entry.session.id, { ...item, kind: 'user' });
         }
       } else if (op.op === 'meta') {
         Object.assign(entry.meta, op.patch);
@@ -461,8 +492,9 @@ export function createTranscriptHub({
   }
 
   function finalizeBatch(entry, { changedIds, metaChanged, turnEnds, queues }) {
-    if (changedIds.size || metaChanged) {
-      scheduleSave(entry);
+    if (changedIds.size || metaChanged || turnEnds.length) {
+      if (turnEnds.length) scheduleSave(entry, 1500);
+      else scheduleSave(entry);
     }
     if (changedIds.size) {
       const changed = [...changedIds].map(id => entry.items.get(id)).filter(Boolean).sort((a, b) => a.order - b.order);
@@ -554,7 +586,8 @@ export function createTranscriptHub({
     } catch {}
 
     const checkNewFiles = async () => {
-      if (entry.stopped || entry.checkingSwitch) return;
+      // Mit Leitung zu Claude Code meldet die Sitzung einen Wechsel selbst (switchTo).
+      if (entry.stopped || entry.checkingSwitch || isLinked?.(entry.session.id)) return;
       entry.checkingSwitch = true;
       try {
         const files = await fsp.readdir(dirPath);
@@ -647,14 +680,14 @@ export function createTranscriptHub({
     const maxOrder = entry.order.length
       ? (entry.items.get(entry.order[entry.order.length - 1])?.order ?? 0)
       : 0;
-    entry.orderBase = maxOrder + 10;
+    entry.orderBase = Math.ceil(maxOrder) + 10;      // Zwischenstellen (x,25 / x,5) dürfen sich nicht fortpflanzen
     entry.offset = 0;
     entry.ino = null;
 
     const switchItem = {
       id: `switch:${newNativeId}`,
       rev: ++entry.rev,
-      order: maxOrder + 5,
+      order: Math.ceil(maxOrder) + 5,
       kind: 'system',
       turn: `switch:${newNativeId}`,
       time: Date.now(),
@@ -998,7 +1031,7 @@ export function createTranscriptHub({
         const found = entry.session.nativeId ? await adapter.locate(entry.session, env).catch(() => null) : null;
         if (found && !entry.stopped && !entry.file) {
           if (entry.locateTimer) {
-            clearInterval(entry.locateTimer);
+            clearTimeout(entry.locateTimer);
             entry.locateTimer = null;
           }
           await attachLocated(entry, found);
@@ -1014,15 +1047,20 @@ export function createTranscriptHub({
     entry.readyPromise = (async () => {
       const ok = await tryLocateNow();
       if (!ok && !entry.stopped && !entry.file) {
-        entry.locateTimer = setInterval(async () => {
-          if (entry.stopped || entry.file) {
-            clearInterval(entry.locateTimer);
-            entry.locateTimer = null;
-            return;
-          }
-          await tryLocateNow();
-        }, 250);
-        entry.locateTimer.unref?.();
+        // Die Datei entsteht meist gleich nach dem Start. Danach nur noch gelegentlich suchen –
+        // nach jeder abgeschickten Nachricht wird ohnehin sofort nachgesehen.
+        const since = Date.now();
+        const again = () => {
+          const age = Date.now() - since;
+          entry.locateTimer = setTimeout(async () => {
+            if (entry.stopped || entry.file) { entry.locateTimer = null; return; }
+            await tryLocateNow();
+            if (entry.stopped || entry.file) { entry.locateTimer = null; return; }
+            again();
+          }, age < 5000 ? 250 : age < 60000 ? 2000 : 10000);
+          entry.locateTimer.unref?.();
+        };
+        again();
       }
     })();
 
@@ -1059,7 +1097,7 @@ export function createTranscriptHub({
     if (entry) {
       entry.stopped = true;
       if (entry.detachTimer) { clearTimeout(entry.detachTimer); entry.detachTimer = null; }
-      if (entry.locateTimer) { clearInterval(entry.locateTimer); entry.locateTimer = null; }
+      if (entry.locateTimer) { clearTimeout(entry.locateTimer); entry.locateTimer = null; }
       if (entry.saveTimer) { clearTimeout(entry.saveTimer); entry.saveTimer = null; }
       if (entry.dirDebounce) { clearTimeout(entry.dirDebounce); entry.dirDebounce = null; }
       if (entry.dirPollTimer) { clearInterval(entry.dirPollTimer); entry.dirPollTimer = null; }
@@ -1333,12 +1371,32 @@ export function createTranscriptHub({
     };
   }
 
+  /** Die Sitzung hat eine andere Unterhaltung geladen (/clear, /resume). */
+  function switchTo(session, newNativeId) {
+    const entry = entries.get(session.id);
+    const dir = entry?.dir || (session._claudeFile ? path.dirname(session._claudeFile) : '');
+    if (entry?.file && dir) {
+      entry.switching = (entry.switching || Promise.resolve())
+        .then(() => switchSessionFile(entry, newNativeId, path.join(dir, newNativeId + '.jsonl')))
+        .catch(err => log?.(`[transcripts] switch: ${err?.message || err}`));
+      return entry.switching;
+    }
+    session._claudeFile = dir ? path.join(dir, newNativeId + '.jsonl') : undefined;
+    onSessionSwitch?.(session, newNativeId);
+    return Promise.resolve();
+  }
+
+  function meta(sessionId) {
+    return entries.get(sessionId)?.meta || null;
+  }
+
   function stop() {
     for (const id of [...entries.keys()]) detach(id);
     blobStore?.stop?.();
   }
 
   return {
+    chats,
     hasAdapter,
     listCandidates,
     canLocate,
@@ -1357,6 +1415,8 @@ export function createTranscriptHub({
     turnHasBlob,
     notePromptSent,
     toLegacyTranscript,
+    switchTo,
+    meta,
     on: (evt, fn) => emitter.on(evt, fn),
     off: (evt, fn) => emitter.off(evt, fn),
     stop

@@ -6,15 +6,15 @@
 
 Run **Antigravity**, **Claude Code**, **Codex**, **Grok**, **OpenCode**, **Hermes Agent**, and a full **Bash terminal** side-by-side inside a self-contained ARM64 Linux + tmux environment right on your phone — with live terminal streaming, real-time Chat v2 with interactive approvals & Antigravity Live Voice, an integrated live Browser tab (`deck-browser`), continuous voice dictation, Git diff review, lock-screen status, and 10 languages.
 
-[![Download APK](https://img.shields.io/badge/Download-APK%20v3.5.2-10B981?style=for-the-badge&logo=android&logoColor=white)](https://github.com/Tends2o/agent-deck-android/releases/latest)
+[![Download APK](https://img.shields.io/badge/Download-APK%20v4.1.0-10B981?style=for-the-badge&logo=android&logoColor=white)](https://github.com/Tends2o/agent-deck-android/releases/latest)
 [![Platform](https://img.shields.io/badge/Platform-Android%208.0%2B%20(ARM64)-14B8A6?style=for-the-badge&logo=android&logoColor=white)](#install-apk)
-[![Agents](https://img.shields.io/badge/AI%20Agents-6%20Harnesses%20%2B%20Bash-3B82F6?style=for-the-badge)](#supported-agents--harnesses)
+[![Agents](https://img.shields.io/badge/AI%20Agents-6%20Harnesses%20%2B%20Local%20Models-3B82F6?style=for-the-badge)](#supported-agents--harnesses)
 [![Languages](https://img.shields.io/badge/Languages-10%20%2B%20Auto-FB923C?style=for-the-badge)](#multi-language-support)
 [![Privacy](https://img.shields.io/badge/Privacy-100%25%20Local%20%26%20BYOK-A78BFA?style=for-the-badge)](#security--privacy-model)
 [![License: MIT](https://img.shields.io/badge/License-MIT-F59E0B?style=for-the-badge)](LICENSE)
 
 <p>
-  <a href="https://github.com/Tends2o/agent-deck-android/releases/latest/download/AgentDeck-3.5.2.apk"><b>⬇ Download AgentDeck-3.5.2.apk (ARM64)</b></a>
+  <a href="https://github.com/Tends2o/agent-deck-android/releases/latest/download/AgentDeck-4.1.0.apk"><b>⬇ Download AgentDeck-4.1.0.apk (ARM64)</b></a>
   &nbsp;·&nbsp;
   <a href="https://github.com/Tends2o/agent-deck-android/releases/latest">GitHub Releases &amp; SHA-256</a>
   &nbsp;·&nbsp;
@@ -41,6 +41,25 @@ Run **Antigravity**, **Claude Code**, **Codex**, **Grok**, **OpenCode**, **Herme
 </table>
 
 </div>
+
+---
+
+## New in 4.1
+
+- **Local models.** Small AI models that run on the phone itself: chat, dictation, speech and search, all offline after the download. One tap sets up a chat model, a recogniser and a voice (1.7 GB together). A picked list shows what fits this phone's memory, and anything else on Hugging Face can be searched and installed.
+- **Two engines for everything, and room for more.** `llama.cpp` runs every GGUF model, `sherpa-onnx` runs the speech models. Neither is built into the app: a small JSON recipe says where an engine comes from and how it starts. A new version is downloaded, checked and tried with *your* models first; it takes over only if all of them still work, and the previous one stays for going back. A GitHub project is enough to draft a recipe for another engine.
+- **Dictation without internet.** Choose "On this phone" and the text appears while you speak, in any terminal or chat. Claude Code stays the default.
+- **Talk with your phone.** A spoken conversation that never leaves the device: listen, think, speak, with a tap to interrupt.
+- **A built-in agent.** `Local` reads, searches and edits files and runs commands with a local model. It asks before every change.
+- **For your own programs.** `http://127.0.0.1:8805/local/v1` speaks the OpenAI and Anthropic protocols, protected by its own key. `deck-models` does everything from any terminal, also for the other agents.
+
+## New in 4.0
+
+- **Claude Code dictation everywhere.** The recogniser behind Claude Code's `/voice` now works in the terminal, in the chat and in every other agent. Words appear while you speak. Nothing is ever sent by itself. It needs a signed-in Claude Code; Android's own speech engine is no longer used.
+- **Second brain.** Every session, file and note has one permanent place on a map. Tilt it and time becomes depth. Search it, open or continue anything, take entries along into a new session, write notes every agent can read (`deck-brain search|show|note` in any terminal). The index is built on the phone and stays there; `.env` files, keys and tokens are left out.
+- **Everything follows your finger.** Views, session list, session switching, sheets and the terminal drawer can be caught and reversed mid-flight. Speed, depth and haptics are adjustable, and "Calm" switches motion off.
+- **Claude Code, first class.** Permission requests, questions and plans arrive as cards through a small local plugin and can be answered from the notification. Context usage, permission mode, goals, project setup and "clarify first" are one tap away. Nothing is approved automatically.
+- **Faster and quieter.** One request paints the first screen, the last session opens without a detour via Home, and idle screens draw nothing.
 
 ---
 
@@ -137,19 +156,42 @@ Switch tabs inside any session without interrupting the running agent:
 
 ---
 
-### 4. Settings: 10 Languages, BYOK Voice Dictation & Local API Key Vault
+### 4. Local Models — Offline Chat, Dictation & Voice
+
+Small models run directly on the phone. The starter set needs one tap, every suggestion shows its size, and an engine update takes over only after your installed models have passed a test run with it.
+
+<table>
+  <tr>
+    <td align="center" width="50%">
+      <img src="docs/screenshots/13-local-models.png" alt="Local models with the starter set and suggestions" width="275"><br>
+      <sub><b>Local Models</b> · Starter Set &amp; Suggestions for Your Phone</sub>
+    </td>
+    <td width="50%">
+      <b>From any terminal</b>
+      <pre>deck-models catalog
+deck-models install lfm3-1.7b
+deck-models ask "Name three rivers"
+deck-models listen note.wav
+deck-models engine update</pre>
+    </td>
+  </tr>
+</table>
+
+---
+
+### 5. Settings: 10 Languages, BYOK Voice Dictation & Local API Key Vault
 
 Everything you need to customize Agent Deck is right inside the Settings sheet — no editing dotfiles required:
 
 - **App Language**: Instant live switching across **Auto (System)** + **10 languages** (including **Russian / Русский**) covering the Web UI, server notifications, Android native UI, lock-screen status, and Home Screen Widget.
-- **Voice Dictation (STT) & Antigravity Live Voice**: Dictate continuously across natural pauses directly into any terminal or chat using **Android on-device speech recognition** (free, zero API key) or your own **OpenRouter (`microsoft/mai-transcribe-2.5`)**, **Groq Whisper**, **OpenAI Whisper**, or **Custom OpenAI-compatible / self-hosted Whisper** endpoint, plus full interactive **Live Voice** controls inside Chat for Antigravity.
+- **Voice Dictation (STT) & Antigravity Live Voice**: Dictate continuously across natural pauses directly into any terminal or chat with **Claude Code's own dictation** (part of your Claude plan) or your own **OpenRouter (`microsoft/mai-transcribe-2.5`)**, **Groq Whisper**, **OpenAI Whisper**, or **Custom OpenAI-compatible / self-hosted Whisper** endpoint, plus full interactive **Live Voice** controls inside Chat for Antigravity.
 - **Optional Agent API Keys**: Prefer API keys over OAuth? Store them safely in the local vault (`~/.agent-deck/secrets.json`, `0600`) — keys are masked in the UI and injected strictly into the matching agent's session only.
 
 <table>
   <tr>
     <td align="center" width="50%">
       <img src="docs/screenshots/11-settings-i18n-stt.png" alt="Settings Language and Voice Dictation" width="275"><br>
-      <sub><b>Language &amp; Voice Dictation (STT)</b> · 9 Languages &amp; BYOK Providers</sub>
+      <sub><b>Language &amp; Voice Dictation (STT)</b> · 10 Languages &amp; BYOK Providers</sub>
     </td>
     <td align="center" width="50%">
       <img src="docs/screenshots/12-settings-apikeys.png" alt="Optional Local Agent API Keys and Notifications" width="275"><br>
@@ -172,6 +214,7 @@ Agent Deck includes a built-in installer (`deck-agents`) and self-healer (`deck-
 | `04` | **Grok** (xAI) | `gk` | `deck-agents install grok` | OAuth or `XAI_API_KEY` | Built-in DNS bridge, guarded updates, live quotas |
 | `05` | **OpenCode** | `oc` | `deck-agents install opencode` | `/connect` or any BYOK key | Native ARM64 glibc harness, multi-provider (`--auto`, `-m`) |
 | `06` | **Hermes Agent** (Nous Research) | `hm` | `deck-agents install hermes` | `/setup` or any BYOK key | Official signed Termux repo, TUI mode (`--tui --yolo`), skills & memory |
+| `07` | **Local** (built in) | `lo` | *Local models* in the app, or `deck-models install lfm3-1.7b` | none, works offline | Small on-device models, asks before every change |
 | `07` | **Terminal** (Linux Bash) | `sh` | Built-in | — | Full ARM64 Linux shell (`pkg`, `git`, `node`, `python3`, `clang`, `make`) |
 
 > Install everything in one command inside the built-in Terminal:
@@ -194,7 +237,7 @@ Agent Deck is engineered as a clean, layered local system with zero external ser
 flowchart LR
   subgraph Android["Android App (app.agdeck)"]
     UI["WebView UI<br/>(xterm.js · Chat · Files · Diff · i18n)"]
-    Native["Native Bridge<br/>(Voice STT · WakeLock · Notifications)"]
+    Native["Native Bridge<br/>(Microphone · WakeLock · Notifications)"]
     Widget["Home Screen Widget<br/>& Lock-Screen Service"]
   end
 
@@ -224,7 +267,7 @@ flowchart LR
 
 <a id="install-apk"></a>
 
-1. **Download & install the ready-made APK** — grab the latest signed **`AgentDeck-3.5.2.apk`** directly from [GitHub Releases](https://github.com/Tends2o/agent-deck-android/releases/latest) (no build tools needed; if you prefer to compile it yourself, see [Building From Source](#building-from-source) below).
+1. **Download & install the ready-made APK** — grab the latest signed **`AgentDeck-4.1.0.apk`** directly from [GitHub Releases](https://github.com/Tends2o/agent-deck-android/releases/latest) (no build tools needed; if you prefer to compile it yourself, see [Building From Source](#building-from-source) below).
    - Requirements: **Android 8.0+ (ARM64 / aarch64)**; allow *Install unknown apps* for your browser or file manager if prompted.
    - You can verify the APK checksum against `SHA256SUMS.txt` on the release page.
 2. **Launch Agent Deck** — on first open, the app automatically unpacks its isolated Linux environment (`node`, `python3`, `git`, `tmux`, `clang`, `pkg`) and starts the local background service.
@@ -237,7 +280,7 @@ flowchart LR
 4. **Sign in or add your keys**:
    - Either sign in interactively via each agent's native OAuth flow (e.g. `claude`, `agy`, `/connect` in OpenCode, `/setup` in Hermes), **or**
    - Open **⚙ Settings → Optional Agent API Keys** and paste your own provider keys.
-5. **Configure Language & Voice Dictation** — in **⚙ Settings**, pick your preferred language (10 languages + Auto) and choose **Android Local** or a cloud STT engine (**OpenRouter MAI-Transcribe 2.5**, **Groq**, **OpenAI**, or **Custom**).
+5. **Configure Language & Voice Dictation** — in **⚙ Settings**, pick your preferred language (10 languages + Auto) and keep **Claude Code** for dictation or choose a cloud STT engine (**OpenRouter MAI-Transcribe 2.5**, **Groq**, **OpenAI**, or **Custom**).
 
 ### Recommended Android Device Settings
 
@@ -309,7 +352,7 @@ cat build.conf
 
 # 4. Build, package, align, and sign the APK
 bash tools/build.sh
-# → Output: out/AgentDeck-3.5.2.apk
+# → Output: out/AgentDeck-4.1.0.apk
 ```
 
 ### Run Automated Tests
@@ -331,6 +374,7 @@ The test suite verifies full translation & placeholder parity across all 10 lang
 │   ├── app/src/main/assets/   # Web UI (HTML, CSS, app.js, i18n.js, deck-term.js, SVG icons, xterm.js)
 │   ├── server/                # Local Node.js + WebSocket server, tmux PTY bridge, settings & i18n
 │   └── tests/                 # Automated unit tests (node:test)
+│   │                          # brain/ = second brain, motion.js + nav.js = gestures, voice.js = dictation
 ├── robust/             # Self-healing Linux runtime scripts (deck-heal, deck-agents, glibc-direct)
 ├── tools/              # Standalone APK build & keystore tooling (build.sh, new-keystore.sh)
 ├── docs/screenshots/   # Real app UI screenshots across all views
@@ -348,3 +392,7 @@ Eine vollständige deutschsprachige Dokumentation findest du in [LIESMICH.md](LI
 ## License
 
 Released under the [MIT License](LICENSE).
+
+### Third-party components
+
+The APK bundles [GeckoView](https://mozilla.github.io/geckoview/) by Mozilla for the built-in browser view, unmodified and under the [Mozilla Public License 2.0](https://www.mozilla.org/MPL/2.0/); its source is at [mozilla-firefox/firefox](https://github.com/mozilla-firefox/firefox). Local engines (llama.cpp, sherpa-onnx) and models are not part of the APK. They are downloaded from their publishers when you choose them and keep their own licenses, which the app shows for each one.

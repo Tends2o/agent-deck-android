@@ -213,12 +213,12 @@ final class Engine {
     /**
      * Synchronisiert die mitgelieferten Robustheits-Skripte (deck-heal, deck-agents, Starter)
      * nach ~/.local/share/agent-deck-robust, ohne neuere lokale Versionen zu überschreiben,
-     * und führt bei Änderungen oder frischer Installation einmalig deck-heal --quiet aus.
+     * und liefert bei Änderungen oder frischer Installation den nötigen Lauf von deck-heal --quiet, sonst null.
      */
-    static synchronized void deployRobust(Context context) {
+    static synchronized Runnable deployRobust(Context context) {
         File srcRoot = new File(deckDir(context), "robust");
         if (!srcRoot.isDirectory()) {
-            return;
+            return null;
         }
         File dstRoot = new File(home(context), ".local/share/agent-deck-robust");
         File dstFiles = new File(dstRoot, "files");
@@ -246,9 +246,14 @@ final class Engine {
         boolean needsHeal = changed
             || !new File(prefix(context), "bin/deck-heal").exists()
             || !new File(prefix(context), "bin/deck-browser").exists()
+            || !new File(prefix(context), "bin/deck-models").exists()
             || !new File(prefix(context), "libexec/agdeck/preload.sh").exists()
+            || !new File(prefix(context), "libexec/agdeck/agdeck-mic").exists()
             || !new File(home(context), ".local/bin/pw-cat").exists();
-        if (needsHeal && dstHeal.isFile()) {
+        if (!needsHeal || !dstHeal.isFile()) {
+            return null;
+        }
+        return () -> {
             chmod(dstHeal, 0755);
             try {
                 File log = logFile(context);
@@ -261,12 +266,19 @@ final class Engine {
                     .redirectOutput(ProcessBuilder.Redirect.appendTo(log));
                 applyEnv(pb, context);
                 java.lang.Process p = pb.start();
-                if (!p.waitFor(20, TimeUnit.SECONDS)) {
+                if (!p.waitFor(60, TimeUnit.SECONDS)) {
                     p.destroyForcibly();
                 }
             } catch (Exception ignored) {
             }
-        }
+        };
+    }
+
+    /** Was der Server zum Starten braucht, ist schon da – der Rest der Umgebung darf nebenher repariert werden. */
+    static boolean canStartBeforeHeal(Context context) {
+        return new File(prefix(context), "libexec/agdeck/preload.sh").exists()
+            && new File(prefix(context), "bin/node").exists()
+            && new File(prefix(context), "bin/tmux").exists();
     }
 
     private static boolean syncRobustFile(File src, File dst, int mode) throws IOException {

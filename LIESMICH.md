@@ -4,19 +4,38 @@
 
 Starte **Antigravity**, **Claude Code**, **Codex**, **Grok**, **OpenCode**, **Hermes Agent** und ein vollwertiges **Linux-Terminal (Bash)** parallel in einer eigenen, selbstheilenden ARM64-Linux-/tmux-Umgebung auf deinem Smartphone — ohne SSH-Server, ohne Cloud-Zwang und ohne fest einprogrammierte API-Keys.
 
-> **⬇ Fertige APK direkt installieren:** [**AgentDeck-3.5.2.apk (ARM64) herunterladen**](https://github.com/Tends2o/agent-deck-android/releases/latest/download/AgentDeck-3.5.2.apk) · [Alle Releases & SHA-256](https://github.com/Tends2o/agent-deck-android/releases/latest)
+> **⬇ Fertige APK direkt installieren:** [**AgentDeck-4.1.0.apk (ARM64) herunterladen**](https://github.com/Tends2o/agent-deck-android/releases/latest/download/AgentDeck-4.1.0.apk) · [Alle Releases & SHA-256](https://github.com/Tends2o/agent-deck-android/releases/latest)
 >
-> Für die ausführliche englische Startseite mit allen 12 Screenshots siehe [README.md](README.md).
+> Für die ausführliche englische Startseite mit allen 13 Screenshots siehe [README.md](README.md).
 
 <div align="center">
 <table>
   <tr>
     <td align="center" width="33%"><img src="docs/screenshots/01-home-dark.png" alt="Startseite Dark" width="230"><br><sub><b>Startseite</b> · 7 Kacheln &amp; Quotas</sub></td>
     <td align="center" width="33%"><img src="docs/screenshots/04-terminal-dock.png" alt="Terminal und Key-Deck" width="230"><br><sub><b>Live-Terminal</b> · D-Pad &amp; Key-Deck</sub></td>
-    <td align="center" width="33%"><img src="docs/screenshots/11-settings-i18n-stt.png" alt="Einstellungen Sprache und Diktat" width="230"><br><sub><b>Einstellungen</b> · 9 Sprachen &amp; Diktat</sub></td>
+    <td align="center" width="33%"><img src="docs/screenshots/11-settings-i18n-stt.png" alt="Einstellungen Sprache und Diktat" width="230"><br><sub><b>Einstellungen</b> · 10 Sprachen &amp; Diktat</sub></td>
   </tr>
 </table>
 </div>
+
+---
+
+## Neu in 4.1
+
+- **Lokale Modelle.** Kleine KI-Modelle, die auf dem Handy selbst laufen: Chat, Diktat, Stimme und Suche, nach dem Laden ganz ohne Internet. Ein Tipp richtet Chat-Modell, Erkennung und Stimme ein (zusammen 1,7 GB). Eine Vorauswahl zeigt, was in den Speicher dieses Handys passt; alles andere auf Hugging Face lässt sich suchen und installieren.
+- **Zwei Engines für alles, weitere jederzeit.** `llama.cpp` führt jedes GGUF-Modell aus, `sherpa-onnx` die Sprachmodelle. Keine davon steckt fest in der App: Ein kleines JSON-Rezept sagt, woher eine Engine kommt und wie sie startet. Eine neue Fassung wird geladen, geprüft und zuerst mit *deinen* Modellen ausprobiert. Sie übernimmt nur, wenn alle weiter laufen, und die vorherige bleibt zum Zurückgehen liegen. Für eine weitere Engine genügt ein GitHub-Projekt, daraus entsteht der Entwurf des Rezepts.
+- **Diktat ohne Internet.** Mit „Auf diesem Handy“ erscheint der Text schon beim Sprechen, in jedem Terminal und Chat. Voreingestellt bleibt Claude Code.
+- **Mit dem Handy sprechen.** Ein Gespräch, das das Gerät nie verlässt: zuhören, nachdenken, antworten, mit einem Tipp zum Unterbrechen.
+- **Ein eingebauter Agent.** `Local` liest, sucht und ändert Dateien und führt Befehle aus, mit einem lokalen Modell. Vor jeder Änderung fragt er.
+- **Für eigene Programme.** `http://127.0.0.1:8805/local/v1` versteht die Protokolle von OpenAI und Anthropic und hat einen eigenen Schlüssel. `deck-models` kann alles auch im Terminal, ebenso für die anderen Agenten.
+
+## Neu in 4.0
+
+- **Claude-Code-Diktat überall.** Die Erkennung hinter `/voice` arbeitet jetzt im Terminal, im Chat und bei jedem anderen Agenten. Die Wörter erscheinen beim Sprechen, abgeschickt wird nie von selbst. Nötig ist ein angemeldetes Claude Code; die Spracherkennung von Android wird nicht mehr benutzt.
+- **Zweites Gehirn.** Jede Sitzung, Datei und Notiz hat einen festen Platz auf einer Karte. Gekippt wird Zeit zu Tiefe. Suchen, öffnen, fortsetzen, Einträge in eine neue Sitzung mitnehmen und Notizen schreiben, die jeder Agent lesen kann (`deck-brain search|show|note` in jedem Terminal). Das Verzeichnis entsteht auf dem Telefon und bleibt dort; `.env`-Dateien, Schlüssel und Tokens werden ausgelassen.
+- **Alles folgt dem Finger.** Ansichten, Sitzungsliste, Sitzungswechsel, Blätter und Terminal-Fenster lassen sich mitten in der Bewegung greifen und umkehren. Tempo, Tiefe und Vibration sind einstellbar, „Ruhig“ schaltet Bewegung ab.
+- **Claude Code ganz eingebunden.** Freigaben, Fragen und Pläne kommen über eine kleine lokale Erweiterung als Karten und lassen sich aus der Benachrichtigung beantworten. Kontextverbrauch, Freigabemodus, Ziele, Projekt-Einrichtung und „Erst klären“ sind einen Tipp entfernt. Nichts wird von selbst freigegeben.
+- **Schneller und ruhiger.** Eine Anfrage füllt den ersten Bildschirm, die letzte Sitzung öffnet ohne Umweg, ruhende Bildschirme zeichnen nichts.
 
 ---
 
@@ -35,7 +54,7 @@ Starte **Antigravity**, **Claude Code**, **Codex**, **Grok**, **OpenCode**, **He
   - **Lokale Live-Vorschau** für Dev-Server auf `127.0.0.1` inkl. HMR & WebSockets
 - **10 Sprachen + Auto**: Englisch, Deutsch, Spanisch, Französisch, Italienisch, Portugiesisch, Türkisch, Japanisch, Chinesisch und **Russisch (Русский)** (Web-UI, Server-Meldungen, Android-Benachrichtigungen & Widget).
 - **Spracheingabe & BYOK-API-Keys**:
-  - Kontinuierliches Diktieren über natürliche Sprechpausen per **Android Lokal** (kostenlos, ohne Key) oder eigenem Key für **OpenRouter (`microsoft/mai-transcribe-2.5`)**, **Groq Whisper**, **OpenAI** oder **Custom/Self-Hosted Whisper** sowie interaktive **Live-Sprache** direkt im Chat (Antigravity)
+  - Kontinuierliches Diktieren über natürliche Sprechpausen mit dem **Diktat von Claude Code** (im Claude-Abo enthalten) oder eigenem Key für **OpenRouter (`microsoft/mai-transcribe-2.5`)**, **Groq Whisper**, **OpenAI** oder **Custom/Self-Hosted Whisper** sowie interaktive **Live-Sprache** direkt im Chat (Antigravity)
   - Optionale Agenten-API-Keys werden ausschließlich lokal in `~/.agent-deck/secrets.json` (`0600`) gespeichert und nur an den jeweils passenden Agenten übergeben.
 - **Sperrbildschirm-Status, Pop-ups & Homescreen-Widget**: Behalte laufende Sitzungen und Rückfragen im Blick, auch wenn die App im Hintergrund läuft.
 
@@ -43,7 +62,7 @@ Starte **Antigravity**, **Claude Code**, **Codex**, **Grok**, **OpenCode**, **He
 
 ## Schnellstart
 
-1. **Fertige APK herunterladen & installieren** — lade die signierte **`AgentDeck-3.5.2.apk`** direkt aus den [GitHub Releases](https://github.com/Tends2o/agent-deck-android/releases/latest) herunter und installiere sie auf deinem Android-Gerät (Android 8.0+, ARM64; ggf. *Unbekannte Apps installieren* erlauben). Alternativ kannst du die APK auch [selbst bauen](#selbst-bauen--testen).
+1. **Fertige APK herunterladen & installieren** — lade die signierte **`AgentDeck-4.1.0.apk`** direkt aus den [GitHub Releases](https://github.com/Tends2o/agent-deck-android/releases/latest) herunter und installiere sie auf deinem Android-Gerät (Android 8.0+, ARM64; ggf. *Unbekannte Apps installieren* erlauben). Alternativ kannst du die APK auch [selbst bauen](#selbst-bauen--testen).
 2. **App öffnen** — beim ersten Start entpackt Agent Deck automatisch seine eigene Linux-Umgebung und startet den lokalen Hintergrunddienst.
 3. **Agenten installieren** — im integrierten Terminal:
    ```bash
@@ -74,7 +93,7 @@ bash tools/new-keystore.sh
 
 # APK bauen und signieren
 bash tools/build.sh
-# Ausgabe: out/AgentDeck-3.5.2.apk
+# Ausgabe: out/AgentDeck-4.1.0.apk
 
 # Automatisierte Tests ausführen
 cd deck && npm test

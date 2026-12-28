@@ -13,7 +13,6 @@
   const mdCache = new Map();
   let hostEl = null;
   let scrollEl = null;
-  let columnEl = null;
   let sentinelEl = null;
   let feedEl = null;
   let outboxEl = null;
@@ -31,7 +30,7 @@
   let searchMatchEls = [];
   let searchMatchIdx = -1;
   let lastRenderSessionId = null;
-  let lastFeedBlocks = new Map(); // blockId -> entry
+  const lastFeedBlocks = new Map(); // blockId -> entry
   let lastWorkingSig = '';
   let wasWorking = false;
   let nearBottom = true;
@@ -318,7 +317,7 @@
         app().openFile?.({ path: fp, name: fp.split('/').pop() || fp, line });
       },
       onOpenRaw: id => openRawModal(id),
-      onOpenImage: (m, src) => openImageModal(m, m.path ? m.path.split('/').pop() : 'Bild', m.path || '')
+      onOpenImage: m => openImageModal(m, m.path ? m.path.split('/').pop() : 'Bild', m.path || '')
     });
     detailWrap.appendChild(detailEl);
     stepEntry.hasFull = !!fullItem;
@@ -697,6 +696,10 @@
         const prefix = translatedPrefix !== prefixKey ? translatedPrefix : (it.meta.kind || '');
         const lbl = it.meta.label || it.text || '';
         pill.textContent = prefix && lbl ? `${prefix}: ${lbl}` : (it.text || lbl);
+      } else if (it.meta?.subtype === 'session_switch') {
+        pill.textContent = t('cm_new_task');
+      } else if (it.meta?.subtype === 'goal_met') {
+        pill.textContent = t('cm_goal_met', { c: it.text || '' });
       } else {
         pill.textContent = it.text || '';
       }
@@ -786,7 +789,6 @@
       <div class="c2-live-announcer sr-only" aria-live="polite"></div>`;
 
     scrollEl = document.getElementById('c2-scroll');
-    columnEl = document.getElementById('c2-column');
     sentinelEl = document.getElementById('c2-sentinel');
     feedEl = document.getElementById('c2-feed');
     outboxEl = document.getElementById('c2-outbox');
@@ -960,22 +962,29 @@
       measureChromeDelta();
     }
 
-    if (immediate) {
-      document.body.classList.add('chat-compact-instant');
-    }
-    document.body.classList.toggle('chat-compact', want);
+    if (immediate) document.body.classList.toggle('chat-compact', want);
+    else glideChrome(() => document.body.classList.toggle('chat-compact', want));
     suppressCompactUntil = now + (immediate ? 80 : lockMs);
     scrollDirAccum = 0;
-
-    if (immediate) {
-      if (scrollEl) void scrollEl.offsetHeight;
-      if (typeof requestAnimationFrame === 'function') {
-        requestAnimationFrame(() => document.body.classList.remove('chat-compact-instant'));
-      } else {
-        document.body.classList.remove('chat-compact-instant');
-      }
-    }
     return true;
+  }
+
+  // Die neue Anordnung gilt sofort (ein Umbruch), nur der Weg dorthin wird verschoben gezeichnet.
+  // So rechnet beim Ein- und Ausblenden der Kopfzeile kein einziges Bild den Chat neu.
+  let glides = [];
+  function glideChrome(change) {
+    const parts = ['#header', '.workspace-head', '#session-strip', '#view-tabs', '#view-content'].map(q => document.querySelector?.(q)).filter(e => e?.animate && e.getBoundingClientRect);
+    const before = parts.map(e => e.getBoundingClientRect().top);
+    for (const g of glides) g.cancel();
+    glides = [];
+    change();
+    if (!parts.length || global.DeckMotion?.calm?.()) return;
+    const speed = global.DeckMotion?.prefs.speed || 1;
+    parts.forEach((e, i) => {
+      const d = before[i] - e.getBoundingClientRect().top;
+      if (Math.abs(d) < 1) return;
+      glides.push(e.animate([{ transform: `translate3d(0,${d}px,0)`, visibility: 'visible' }, { transform: 'none', visibility: 'visible' }], { duration: 240 / speed, easing: 'cubic-bezier(0.22, 1, 0.36, 1)' }));
+    });
   }
 
   function onComposerBlur() {
@@ -998,16 +1007,8 @@
     cancelPinBottom();
     const wasCompact = document.body.classList.contains('chat-compact');
     const immediate = !!opts.immediate;
-    if (immediate) {
-      document.body.classList.add('chat-compact-instant');
-      document.body.classList.remove('chat-compact');
-      void scrollEl.offsetHeight;
-      if (typeof requestAnimationFrame === 'function') {
-        requestAnimationFrame(() => document.body.classList.remove('chat-compact-instant'));
-      } else {
-        document.body.classList.remove('chat-compact-instant');
-      }
-    } else if (wasCompact) {
+    if (immediate) document.body.classList.remove('chat-compact');
+    else if (wasCompact) {
       setCompact(false, { force: true, immediate: false, lockMs: Math.max(COMPACT_LOCK_MS, 340) });
     }
     suppressCompactUntil = Math.max(suppressCompactUntil, Date.now() + 340);
@@ -1633,6 +1634,7 @@
   function onMessage(msg) {
     if (!msg || typeof msg.type !== 'string') return;
     if (msg.type === 'chat:init' && msg.id) {
+      if (msg.link) global.DeckClaude?.apply?.(msg.id, msg.link);
       const prev = store().get(msg.id);
       const isDelta = !!(prev?._pendingDeltaInit && prev.items.size > 0);
       if (prev) prev._pendingDeltaInit = false;
@@ -1653,6 +1655,11 @@
         renderActive({ initialOpen: !isDelta, addedIds: isDelta ? res.addedIds : [] });
         global.DeckChat?.interact?.render?.();
       }
+      return;
+    }
+
+    if (msg.type === 'chat:link' && msg.id) {
+      global.DeckClaude?.apply?.(msg.id, msg.link || null);
       return;
     }
 
@@ -1812,7 +1819,22 @@
     return true;
   }
 
+  /** Zu einer bestimmten Nachricht springen; ältere Seiten werden dafür nachgeladen. */
+  async function jumpTo(sessionId, itemId) {
+    const until = Date.now() + 9000;
+    for (let pages = 0; pages < 20 && Date.now() < until;) {
+      if (activeSessionId === sessionId && scrollToItem(itemId)) return true;
+      const st = store().get(sessionId);
+      if (activeSessionId !== sessionId || !st || !st.order?.length || st.loadingMore) { await new Promise(r => setTimeout(r, 80)); continue; }
+      if (!st.hasMore) return false;
+      pages++;
+      await triggerLoadOlder();
+    }
+    return false;
+  }
+
   global.DeckChat = Object.assign(global.DeckChat || {}, {
+    jumpTo,
     open,
     close,
     resync,

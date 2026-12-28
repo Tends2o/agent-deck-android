@@ -7,7 +7,7 @@ import vm from 'node:vm';
 import { fileURLToPath } from 'node:url';
 
 import { AGENTS, agentArgs, safePath } from '../server/core.mjs';
-import { createSettingsStore, STT_PROVIDERS, AGENT_KEY_NAMES } from '../server/settings.mjs';
+import { createSettingsStore, STT_PROVIDERS } from '../server/settings.mjs';
 import { SUPPORTED_SERVER_LANGS, serverT } from '../server/i18n-server.mjs';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
@@ -107,10 +107,16 @@ test('settings.mjs stores secrets safely (0600), masks API keys, validates endpo
     const store = createSettingsStore(tmp, {});
     const init = store.getPublicSettings();
     assert.equal(init.language, 'auto');
-    assert.equal(init.stt.provider, 'android-local');
+    assert.equal(init.stt.provider, 'claude-code');
+    assert.equal(init.stt.direct, true);
     assert.equal(init.stt.cloudReady, false);
     assert.equal(init.stt.providers.openrouter.defaultModel, 'microsoft/mai-transcribe-2.5');
     assert.equal(STT_PROVIDERS.openrouter.defaultModel, 'microsoft/mai-transcribe-2.5');
+
+    // Wer noch die alte Android-Erkennung gespeichert hat, landet bei Claude Code.
+    fs.writeFileSync(path.join(tmp, 'settings.json'), JSON.stringify({ stt: { provider: 'android-local', language: 'de' } }));
+    const migrated = createSettingsStore(tmp, {}).getPublicSettings();
+    assert.deepEqual([migrated.stt.provider, migrated.stt.language], ['claude-code', 'de']);
 
     // Configure Russian UI + OpenRouter MAI-Transcribe 2.5
     const afterOr = store.patchSettings({

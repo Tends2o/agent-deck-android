@@ -1,0 +1,6 @@
+#!/data/data/app.agdeck/files/usr/bin/bash
+# agdeck-robust: deck-models v1
+# Lokale Modelle und ihre Engines im Terminal, auch für Agenten.
+P=/data/data/app.agdeck/files/usr
+export PREFIX="${PREFIX:-$P}"
+exec "$PREFIX/bin/node" "$PREFIX/opt/agent-deck/server/local/cli.mjs" "$@"

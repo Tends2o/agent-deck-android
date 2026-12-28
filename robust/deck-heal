@@ -1,5 +1,5 @@
 #!/data/data/app.agdeck/files/usr/bin/bash
-# agdeck-robust: deck-heal v6
+# agdeck-robust: deck-heal v9
 # deck-heal – hält die Robustheits-Bausteine von Agent Deck installiert und repariert sie,
 # z. B. nachdem ein App-Update Dateien überschrieben hat.
 #
@@ -74,12 +74,41 @@ install_component agdeck-guard.py "$P/libexec/agdeck/agdeck-guard.py"  644
 install_component agdeck-env.sh   "$P/etc/profile.d/agdeck-env.sh"     644
 install_component deck-agents     "$P/bin/deck-agents"                 755
 install_component deck-browser    "$P/bin/deck-browser"                755
+install_component deck-brain      "$P/bin/deck-brain"                  755
+install_component deck-models     "$P/bin/deck-models"                 755
 install_component deck-audio-wrap "$P/libexec/agdeck/deck-audio-wrap"  755
+
+# Rekorder (arecord, pw-record, pw-cat): kleines Programm, das den Ton direkt vom Mikrofon-Dienst der
+# App holt. Liegt als Text (Kennung, Prüfsumme, base64) bei, weil die Kennung sonst nicht lesbar wäre.
+# Kann es nicht helfen, ruft es selbst den PulseAudio-Weg auf ($P/libexec/agdeck/pulse/<name>).
+install_mic() {
+	local src=$FILES/agdeck-mic.b64 dst=$P/libexec/agdeck/agdeck-mic want have sum tmp
+	want=$(marker_version "$src")
+	[[ -n $want ]] || return 0
+	have=$(cat "$dst.version" 2>/dev/null)
+	[[ -x $dst && $have == "$want" ]] && return 0
+	sum=$(sed -n '2s/^# sha256 //p' "$src")
+	tmp=$dst.agdeck-tmp.$$
+	mkdir -p "${dst%/*}"
+	if sed '1,2d' "$src" | base64 -d > "$tmp" 2>/dev/null && [[ $(sha256sum < "$tmp") == "$sum  -" ]] &&
+		chmod 755 "$tmp" && [[ $("$tmp" --version 2>/dev/null) == *"Agent Deck microphone"* ]] && mv -f "$tmp" "$dst"; then
+		printf '%s' "$want" > "$dst.version"
+		note "agdeck-mic → $dst (${have:+v$have→}v$want)"
+	else
+		rm -f "$tmp"
+		note "FEHLER: agdeck-mic läuft hier nicht – Aufnahme bleibt beim PulseAudio-Weg"
+	fi
+}
+install_mic
 if [[ -x $P/libexec/agdeck/deck-audio-wrap ]]; then
-	mkdir -p "$H/.local/bin"
+	mkdir -p "$H/.local/bin" "$P/libexec/agdeck/pulse"
 	for _aw in pw-cat pw-play pw-record aplay arecord; do
-		if [[ $(readlink "$H/.local/bin/$_aw" 2>/dev/null) != "$P/libexec/agdeck/deck-audio-wrap" ]]; then
-			ln -sfn "$P/libexec/agdeck/deck-audio-wrap" "$H/.local/bin/$_aw" && note "Audio-Wrapper angelegt: ~/.local/bin/$_aw"
+		[[ $(readlink "$P/libexec/agdeck/pulse/$_aw" 2>/dev/null) == ../deck-audio-wrap ]] ||
+			ln -sfn ../deck-audio-wrap "$P/libexec/agdeck/pulse/$_aw"
+		_want=$P/libexec/agdeck/deck-audio-wrap
+		case $_aw in arecord|pw-record|pw-cat) [[ -x $P/libexec/agdeck/agdeck-mic ]] && _want=$P/libexec/agdeck/agdeck-mic ;; esac
+		if [[ $(readlink "$H/.local/bin/$_aw" 2>/dev/null) != "$_want" ]]; then
+			ln -sfn "$_want" "$H/.local/bin/$_aw" && note "Audio-Befehl angelegt: ~/.local/bin/$_aw"
 		fi
 	done
 fi
@@ -223,6 +252,14 @@ for n in antigravity grok; do
 		test-failed) bad "Update-Schutz $n: Funktionstest schlägt fehl" ;;
 	esac
 done
+
+echo "Diktat (Claude Code):"
+if [[ $("$H/.local/bin/arecord" --version 2>/dev/null) == *"Agent Deck microphone"* ]]; then
+	if [[ -S $H/.agent-deck/run/mic.sock ]]; then ok "Rekorder und Mikrofon-Dienst der App bereit"
+	else info "Rekorder bereit, Mikrofon-Dienst nicht erreichbar (App-Oberfläche einmal öffnen)"; fi
+else
+	info "Aufnahme läuft über PulseAudio (langsamerer Start)"
+fi
 
 echo "Selbstheilung:"
 [[ $(<"$H/.bashrc") == *"agent-deck-robust v3"* ]] && ok "läuft in jedem neuen Terminal" || bad "Aufruf in ~/.bashrc fehlt"

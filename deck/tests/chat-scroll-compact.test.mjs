@@ -143,11 +143,11 @@ function setupRenderHarness({
   const stripEl = reg(createEl('session-strip', 'div'));
   stripEl.offsetHeight = stripHeight;
 
-  const chatView = reg(createEl('chat-view', 'section'));
-  const chatMessages = reg(createEl('chat-messages', 'div'));
-  const chatNote = reg(createEl('chat-note', 'div'));
+  reg(createEl('chat-view', 'section'));
+  reg(createEl('chat-messages', 'div'));
+  reg(createEl('chat-note', 'div'));
   const chat2 = reg(createEl('chat2', 'div'));
-  const galBtn = reg(createEl('chat-gallery-btn', 'button'));
+  reg(createEl('chat-gallery-btn', 'button'));
 
   const scrollEl = reg(createEl('c2-scroll', 'div'));
   scrollElRef = scrollEl;
@@ -157,13 +157,13 @@ function setupRenderHarness({
   });
   scrollEl.scrollHeight = scrollHeight;
 
-  const columnEl = reg(createEl('c2-column', 'div'));
-  const sentinelEl = reg(createEl('c2-sentinel', 'div'));
-  const loadOlderBtn = reg(createEl('c2-load-older-btn', 'button'));
+  reg(createEl('c2-column', 'div'));
+  reg(createEl('c2-sentinel', 'div'));
+  reg(createEl('c2-load-older-btn', 'button'));
   const feedEl = reg(createEl('c2-feed', 'div'));
-  const outboxEl = reg(createEl('c2-outbox', 'div'));
-  const workingEl = reg(createEl('c2-working', 'div'));
-  const jumpNewBtn = reg(createEl('c2-jump-new', 'button'));
+  reg(createEl('c2-outbox', 'div'));
+  reg(createEl('c2-working', 'div'));
+  reg(createEl('c2-jump-new', 'button'));
   const announcerEl = createEl('', 'div');
 
   // Wire innerHTML assignment on #chat2 so ensureHostDom finds our mock elements
@@ -497,30 +497,17 @@ test('mid-animation gradual clientHeight changes during 220ms CSS transition nev
   assert.equal(h.compactTransitions.length, 1, 'zero reversal during or after gradual 220ms transition');
 });
 
-test('chat.css smoothly transitions #header and #session-strip without display:none snap or tab font-size jump', () => {
+test('Kopfzeile: neue Anordnung in einem Schritt, der Weg dorthin wird nur gezeichnet', () => {
   const css = fs.readFileSync(path.join(DECK_ROOT, 'app/src/main/assets/chat/chat.css'), 'utf8');
-  const compactSection = css.slice(
-    css.indexOf('/* Smooth compact header'),
-    css.indexOf('.chat-search-nav')
-  );
-  assert.ok(compactSection.length > 200, 'compact header CSS block should exist');
-
-  // Must NOT snap #header or #session-strip via display:none
-  assert.doesNotMatch(compactSection, /chat-compact[^}]*#header[^}]*\{[^}]*display\s*:\s*none/s);
-  assert.doesNotMatch(compactSection, /chat-compact[^}]*#session-strip[^}]*\{[^}]*display\s*:\s*none/s);
-
-  // Must NOT change font-size on .view-tabs button in compact mode (causes horizontal tab jitter)
-  const tabRule = compactSection.match(/\.view-tabs\s+button\s*\{[^}]*\}/g) || [];
-  assert.ok(tabRule.length >= 2, 'expected transition and compact rules for .view-tabs button');
-  for (const r of tabRule) {
-    assert.doesNotMatch(r, /font-size\s*:/, 'view-tabs button should keep constant font-size across compact transitions');
-  }
-
-  // Must slide smoothly using margin-top and measured CSS variables
-  assert.match(compactSection, /margin-top:\s*calc\(var\(--c2-header-h/);
-  assert.match(compactSection, /margin-top:\s*calc\(var\(--c2-strip-h/);
-
-  // Compact transition selectors must carry .chat-v2.view-chat.chat-compact so visibility delay wins over expanded transition
-  assert.match(compactSection, /body\.chat-v2\.view-chat\.chat-compact:not\(\.keyboard-open\):not\(\.focus-mode\):not\(\.chat-compact-instant\)\s+#header/);
-  assert.match(compactSection, /body\.chat-v2\.view-chat\.chat-compact:not\(\.keyboard-open\):not\(\.focus-mode\):not\(\.chat-compact-instant\)\s+#session-strip/);
+  const part = css.slice(css.indexOf('/* Kopf beim Lesen'), css.indexOf('.chat-search-nav'));
+  assert.ok(part.length > 200);
+  assert.match(part, /margin-top:\s*calc\(var\(--c2-header-h/);
+  assert.match(part, /margin-top:\s*calc\(var\(--c2-strip-h/);
+  // Ein Übergang auf margin, padding oder Höhe ließe den ganzen Chat in jedem Bild neu umbrechen.
+  assert.doesNotMatch(part, /transition/);
+  assert.doesNotMatch(part.replace(/#artifact-tray\s*\{[^}]*\}/g, ''), /display\s*:\s*none/);
+  const js = fs.readFileSync(path.join(DECK_ROOT, 'app/src/main/assets/chat/chat-render.js'), 'utf8');
+  const glide = js.slice(js.indexOf('function glideChrome'), js.indexOf('function onComposerBlur'));
+  assert.match(glide, /translate3d/);
+  assert.doesNotMatch(glide, /margin|padding|height:/);
 });

@@ -620,7 +620,7 @@ def messages(agent, sid):
 
 def main(req):
     agent = req.get('agent')
-    if agent in ('shell', 'opencode', 'hermes'):  # Kein lokaler Agenten-Verlauf-Parser nötig
+    if agent in ('shell', 'opencode', 'hermes', 'local'):  # Kein lokaler Agenten-Verlauf-Parser nötig
         if req.get('action') == 'index':
             return []
         return {'messages': [], 'usage': {}, 'pagination': {'before': 0, 'total': 0}}

@@ -1,0 +1,7 @@
+{
+  "name": "deck",
+  "version": "4.0.0",
+  "description": "Connects Claude Code sessions started by Agent Deck with the app on the same phone.",
+  "author": { "name": "Agent Deck" },
+  "license": "MIT"
+}

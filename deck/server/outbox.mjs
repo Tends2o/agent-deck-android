@@ -38,6 +38,7 @@ export function createOutbox({
       created: e.created,
       sentAt: e.sentAt || 0,
       state: e.state,
+      ...(e.accepted && e.state === 'sent' ? { accepted: true } : {}),
       ...(e.error ? { error: e.error } : {})
     };
   }
@@ -82,6 +83,7 @@ export function createOutbox({
           attachments: Array.isArray(row.attachments) ? row.attachments : [],
           created: Number(row.created) || nowFn(),
           sentAt: Number(row.sentAt) || 0,
+          accepted: !!row.accepted,
           state: row.state === 'sending' ? 'failed' : (row.state || 'queued'),
           error: row.state === 'sending' ? 'Server neu gestartet' : String(row.error || '')
         };
@@ -104,6 +106,14 @@ export function createOutbox({
     if (!m) return false;
     for (const e of m.values()) {
       if (e.state === 'queued') return true;
+    }
+    return false;
+  }
+
+  /** Wartet noch etwas, das mit dem Ende der Sitzung verloren wäre? */
+  function hasOpen(sessionId) {
+    for (const e of bySession.get(sessionId)?.values() || []) {
+      if (e.state === 'queued' || (e.state === 'sent' && e.accepted)) return true;
     }
     return false;
   }
@@ -186,7 +196,6 @@ export function createOutbox({
     const candidates = [...m.values()]
       .filter(e => e.state === 'sent' || e.state === 'sending')
       .sort((a, b) => (a.created || 0) - (b.created || 0));
-    if (!candidates.length) return false;
 
     const cleanItem = normalizeForMatch(item.text || '');
     for (const e of candidates) {
@@ -196,6 +205,13 @@ export function createOutbox({
       }
       if (!cleanEntry && !cleanItem && attachmentNamesOverlap(e.attachments, item)) {
         return markDelivered(sessionId, e.clientMsgId);
+      }
+    }
+
+    // Schon als „nicht bestätigt“ gemeldet, aber doch angekommen: Dann darf niemand sie ein zweites Mal schicken.
+    if (cleanItem) {
+      for (const e of m.values()) {
+        if (e.state === 'failed' && e.sentAt && normalizeForMatch(e.text) === cleanItem) return markDelivered(sessionId, e.clientMsgId);
       }
     }
 
@@ -221,7 +237,9 @@ export function createOutbox({
     const target = (needle && candidates.find(e => normalizeForMatch(e.text) === needle)) || candidates[0];
     if (!target) return false;
     target.sentAt = nowFn();
-    saveSync();
+    // Steht in der Warteschlange des Agenten selbst: Das kann lange dauern und ist kein Fehler.
+    target.accepted = op.operation === 'enqueue' || !op.operation;
+    notify(sessionId);
     return true;
   }
 
@@ -231,16 +249,18 @@ export function createOutbox({
     const queued = [...m.values()]
       .filter(e => e.state === 'queued')
       .sort((a, b) => (a.created || 0) - (b.created || 0));
-    if (!queued.length) return { drained: false };
 
     if (isEnded) {
-      for (const e of queued) {
+      const lost = [...m.values()].filter(e => e.state === 'queued' || (e.state === 'sent' && e.accepted));
+      if (!lost.length) return { drained: false };
+      for (const e of lost) {
         e.state = 'failed';
         e.error = 'Sitzung beendet';
       }
       notify(sessionId);
       return { drained: false, failed: true };
     }
+    if (!queued.length) return { drained: false };
 
     if (hasInteraction || draining.has(sessionId)) {
       return { drained: false, blocked: true };
@@ -276,7 +296,7 @@ export function createOutbox({
     const touched = new Set();
     for (const [sid, m] of bySession) {
       for (const e of m.values()) {
-        if (e.state === 'sent' || e.state === 'sending') {
+        if ((e.state === 'sent' && !e.accepted) || e.state === 'sending') {
           const refTime = e.sentAt || e.created || 0;
           if (now - refTime > failTimeoutMs) {
             e.state = 'failed';
@@ -318,6 +338,7 @@ export function createOutbox({
   return {
     list,
     hasQueued,
+    hasOpen,
     enqueue,
     markSending,
     markSent,
